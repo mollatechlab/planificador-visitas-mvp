@@ -9,6 +9,58 @@ st.set_page_config(page_title="Planificador de Visitas MVP", layout="wide")
 st.title("📅 Planificador de Visitas - MVP")
 st.markdown("**Demo para automatizar el plan de visitas comerciales** (segmentación A/B/C/P + rutas)")
 
+# Approximate coordinates for main localities (Valencia area and nearby)
+LOCALIDAD_COORDS = {
+    "VALENCIA": (39.4699, -0.3763),
+    "ALFAFAR": (39.4233, -0.3898),
+    "BENETUSER": (39.4250, -0.3961),
+    "CATARROJA": (39.4000, -0.4000),
+    "TORRENT": (39.4361, -0.4653),
+    "SILLA": (39.3619, -0.4122),
+    "PAIPORTA": (39.4281, -0.4177),
+    "MASSANASA": (39.4083, -0.3986),
+    "ALDAIA": (39.4639, -0.4606),
+    "PICASSENT": (39.3617, -0.4617),
+    "DENIA": (38.8408, 0.1057),
+    "GANDIA": (38.9667, -0.1833),
+    "ALCOY": (38.7055, -0.4743),
+    "CALPE": (38.6457, 0.0494),
+    "ALZIRA": (39.1517, -0.4350),
+    "CARLET": (39.2267, -0.5217),
+    "PATERNA": (39.5028, -0.4406),
+    "MISLATA": (39.4750, -0.4181),
+    "BURJASSOT": (39.5097, -0.4111),
+    "MANISES": (39.4917, -0.4611),
+    "QUART DE POBLET": (39.4833, -0.4417),
+    "CASTELLON": (39.9864, -0.0513),
+    "VILLAJOYOSA": (38.5072, -0.2328),
+    "BENICARLO": (40.4167, 0.4167),
+    "PEGO": (38.8417, -0.1167),
+    "OLIVA": (38.9194, -0.1214),
+    "BENIPARREL": (39.3833, -0.4111),
+    "ALCASSER": (39.3667, -0.4417),
+    "ALMUSSAFES": (39.2917, -0.4167),
+    "BENIFAIO": (39.2833, -0.4250),
+    "SEDAVI": (39.4250, -0.3833),
+    "MELIANA": (39.5278, -0.3486),
+    "PUZOL": (39.6167, -0.3000),
+    "MASSAMAGREL": (39.5667, -0.3333),
+    "RAFELBUNYOL": (39.5917, -0.3333),
+    "FOIOS": (39.5389, -0.3569),
+    "MUSEROS": (39.5667, -0.3417),
+    "VINAROZ": (40.4700, 0.4740),
+    "ALCOCÉBER": (40.2500, 0.2833),
+    "OROPESA": (40.0917, 0.1333),
+    "PEÑISCOLA": (40.3583, 0.4083),
+    "TORREBLANCA": (40.2167, 0.2000),
+}
+
+def get_coords(localidad):
+    if not localidad or pd.isna(localidad):
+        return None
+    loc = str(localidad).strip().upper()
+    return LOCALIDAD_COORDS.get(loc)
+
 # --- Load data ---
 @st.cache_data
 def load_data():
@@ -21,7 +73,6 @@ df_all = load_data()
 
 if df_all.empty:
     st.warning("⚠️ No se cargaron datos automáticos. Sube el archivo de clientes para continuar.")
-    st.info("Puedes usar el CSV limpio de Carolina y Santos (descárgalo si lo tienes o genera uno).")
     uploaded = st.file_uploader("Sube Excel o CSV de clientes", type=["xlsx", "xls", "csv"])
     if uploaded is not None:
         if uploaded.name.endswith('.csv'):
@@ -32,7 +83,7 @@ if df_all.empty:
     else:
         st.stop()
 
-# --- Sidebar: Parameters ---
+# --- Sidebar ---
 st.sidebar.header("⚙️ Parámetros configurables")
 
 comerciales = sorted(df_all['comercial'].dropna().unique().tolist()) if 'comercial' in df_all.columns else ['Todos']
@@ -131,43 +182,73 @@ if st.button("🚀 Generar Plan de Visitas", type="primary"):
                 })
         
         agenda_df = pd.DataFrame(agenda)
-        total_visits = len(agenda_df)
-        clients_covered = agenda_df['Cliente'].nunique() if not agenda_df.empty else 0
+        st.session_state['agenda_df'] = agenda_df
+        st.session_state['plan_generated'] = True
+
+# Show results if plan exists
+if st.session_state.get('plan_generated') and 'agenda_df' in st.session_state:
+    agenda_df = st.session_state['agenda_df']
+    total_visits = len(agenda_df)
+    clients_covered = agenda_df['Cliente'].nunique() if not agenda_df.empty else 0
+    plan_days_count = agenda_df['Fecha'].nunique() if not agenda_df.empty else 0
+    
+    st.success(f"✅ Plan generado: **{total_visits}** visitas a **{clients_covered}** clientes en {plan_days_count} días laborables")
+    
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Visitas totales", total_visits)
+    col2.metric("Clientes cubiertos", clients_covered)
+    col3.metric("Promedio visitas/día", f"{total_visits / max(plan_days_count,1):.1f}")
+    
+    st.subheader("📋 Agenda de Visitas")
+    if not agenda_df.empty:
+        st.dataframe(agenda_df, use_container_width=True, height=350)
         
-        st.success(f"✅ Plan generado: **{total_visits}** visitas a **{clients_covered}** clientes en {len(plan_days)} días laborables")
+        # --- MAPA POR DÍA ---
+        st.subheader("🗺️ Mapa de la ruta del día")
+        fechas_disponibles = sorted(agenda_df['Fecha'].unique())
+        dia_sel = st.selectbox("Selecciona un día para ver el mapa", fechas_disponibles)
         
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Visitas totales", total_visits)
-        col2.metric("Clientes cubiertos", clients_covered)
-        col3.metric("Promedio visitas/día", f"{total_visits / max(len(plan_days),1):.1f}")
+        dia_df = agenda_df[agenda_df['Fecha'] == dia_sel].copy()
+        map_data = []
+        for _, row in dia_df.iterrows():
+            coords = get_coords(row['Localidad'])
+            if coords:
+                map_data.append({
+                    'lat': coords[0],
+                    'lon': coords[1],
+                    'Cliente': row['Cliente'],
+                    'Localidad': row['Localidad'],
+                    'Tipo': row['Tipo'],
+                    'Ruta': row['Ruta']
+                })
         
-        st.subheader("📋 Agenda de Visitas")
-        if not agenda_df.empty:
-            st.dataframe(agenda_df, use_container_width=True, height=400)
-            daily_summary = agenda_df.groupby('Fecha').size().reset_index(name='Visitas')
-            st.subheader("📊 Carga por día")
-            st.bar_chart(daily_summary.set_index('Fecha'))
-            
-            output = BytesIO()
-            with pd.ExcelWriter(output, engine='openpyxl') as writer:
-                agenda_df.to_excel(writer, sheet_name='Agenda', index=False)
-                visitables[['codigo', 'nombre_comercial', 'localidad', 'ruta', 'tipo', 'visitas_necesarias']].to_excel(
-                    writer, sheet_name='Clientes Planificados', index=False)
-            st.download_button(
-                label="⬇️ Descargar Plan en Excel",
-                data=output.getvalue(),
-                file_name=f"Plan_Visitas_{comercial_sel}_{start_date}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
+        if map_data:
+            map_df = pd.DataFrame(map_data)
+            st.map(map_df[['lat', 'lon']], zoom=10, use_container_width=True)
+            st.caption(f"Día {dia_sel}: {len(dia_df)} visitas · {len(map_data)} con ubicación en el mapa")
+            # Show list with order
+            st.write("**Orden sugerido de visitas (por aparición):**")
+            st.dataframe(dia_df[['Cliente', 'Localidad', 'Ruta', 'Tipo']], use_container_width=True, hide_index=True)
         else:
-            st.info("No se asignaron visitas. Revisa parámetros o datos.")
+            st.info("No hay coordenadas disponibles para las localidades de este día. Añade más localidades al diccionario o usa geocodificación.")
+        
+        # Export
+        output = BytesIO()
+        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+            agenda_df.to_excel(writer, sheet_name='Agenda', index=False)
+        st.download_button(
+            label="⬇️ Descargar Plan en Excel",
+            data=output.getvalue(),
+            file_name=f"Plan_Visitas_{comercial_sel}_{start_date}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    else:
+        st.info("No se asignaron visitas. Revisa parámetros o datos.")
 
 st.divider()
 st.subheader("👥 Clientes cargados")
 cols_to_show = [c for c in ['codigo', 'nombre_comercial', 'localidad', 'ruta', 'tipo', 'observaciones', 'visitable'] if c in df.columns]
 if cols_to_show:
-    st.dataframe(df[cols_to_show].head(300), use_container_width=True, height=300)
-else:
-    st.dataframe(df.head(100), use_container_width=True)
+    st.dataframe(df[cols_to_show].head(300), use_container_width=True, height=250)
 
-st.caption("MVP para demostración. Parámetros configurables. Lógica extensible con optimización de rutas y geolocalización.")
+st.caption("MVP para demostración. Incluye mapa aproximado por día usando coordenadas de las principales localidades. Lógica extensible con optimización de rutas real (OR-Tools + geocoding).")
