@@ -6,10 +6,34 @@ from io import BytesIO
 
 st.set_page_config(page_title="Planificador de Visitas MVP", layout="wide")
 
+# --- Password protection ---
+def check_password():
+    def password_entered():
+        if st.session_state.get("password") == "ITVSI":
+            st.session_state["password_correct"] = True
+            if "password" in st.session_state:
+                del st.session_state["password"]
+        else:
+            st.session_state["password_correct"] = False
+
+    if "password_correct" not in st.session_state:
+        st.title("🔐 Acceso restringido")
+        st.text_input("Introduce la contraseña", type="password", on_change=password_entered, key="password")
+        st.stop()
+    elif not st.session_state["password_correct"]:
+        st.title("🔐 Acceso restringido")
+        st.text_input("Introduce la contraseña", type="password", on_change=password_entered, key="password")
+        st.error("Contraseña incorrecta")
+        st.stop()
+    return True
+
+check_password()
+
+# --- Main app ---
 st.title("📅 Planificador de Visitas - MVP")
 st.markdown("**Demo para automatizar el plan de visitas comerciales** (segmentación A/B/C/P + rutas)")
 
-# Approximate coordinates for main localities (Valencia area and nearby)
+# Approximate coordinates for main localities
 LOCALIDAD_COORDS = {
     "VALENCIA": (39.4699, -0.3763),
     "ALFAFAR": (39.4233, -0.3898),
@@ -226,11 +250,10 @@ if st.session_state.get('plan_generated') and 'agenda_df' in st.session_state:
             map_df = pd.DataFrame(map_data)
             st.map(map_df[['lat', 'lon']], zoom=10, use_container_width=True)
             st.caption(f"Día {dia_sel}: {len(dia_df)} visitas · {len(map_data)} con ubicación en el mapa")
-            # Show list with order
             st.write("**Orden sugerido de visitas (por aparición):**")
             st.dataframe(dia_df[['Cliente', 'Localidad', 'Ruta', 'Tipo']], use_container_width=True, hide_index=True)
         else:
-            st.info("No hay coordenadas disponibles para las localidades de este día. Añade más localidades al diccionario o usa geocodificación.")
+            st.info("No hay coordenadas disponibles para las localidades de este día.")
         
         # Export
         output = BytesIO()
@@ -251,4 +274,4 @@ cols_to_show = [c for c in ['codigo', 'nombre_comercial', 'localidad', 'ruta', '
 if cols_to_show:
     st.dataframe(df[cols_to_show].head(300), use_container_width=True, height=250)
 
-st.caption("MVP para demostración. Incluye mapa aproximado por día usando coordenadas de las principales localidades. Lógica extensible con optimización de rutas real (OR-Tools + geocoding).")
+st.caption("MVP para demostración. Acceso protegido. Incluye mapa aproximado por día.")
