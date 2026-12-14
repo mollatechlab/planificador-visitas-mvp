@@ -167,20 +167,42 @@ if st.button("🚀 Generar Plan de Visitas", type="primary"):
         
         daily_load = {d: [] for d in plan_days}
         daily_count = {d: 0 for d in plan_days}
+        daily_clients = {d: set() for d in plan_days}  # Track clients already scheduled each day
         
         for _, client in visitables.iterrows():
             visitas_restantes = int(client['visitas_necesarias'])
             ruta = str(client.get('ruta', ''))
+            client_id = str(client.get('codigo', client['nombre_comercial']))
             
-            for _ in range(visitas_restantes):
-                candidates = [d for d in plan_days if daily_count[d] < max_visits_day]
+            assigned_days = []
+            for i in range(visitas_restantes):
+                # Candidates: days with capacity AND client not already scheduled that day
+                candidates = [
+                    d for d in plan_days 
+                    if daily_count[d] < max_visits_day and client_id not in daily_clients[d]
+                ]
                 if not candidates:
                     break
+                
+                # Prefer route grouping if enabled
                 if prefer_routes and ruta and ruta != 'nan':
-                    preferred = [d for d in candidates if any(str(c.get('ruta','')) == ruta for c in daily_load[d])]
+                    preferred = [
+                        d for d in candidates 
+                        if any(str(c.get('ruta', '')) == ruta for c in daily_load[d])
+                    ]
                     if preferred:
                         candidates = preferred
+                
+                # Prefer spreading visits (avoid consecutive if possible)
+                if assigned_days:
+                    last_assigned = max(assigned_days)
+                    min_gap = max(1, int(client['freq_semanas'] * 5 * 0.7))  # rough working days gap
+                    spaced = [d for d in candidates if (d - last_assigned).days >= min_gap]
+                    if spaced:
+                        candidates = spaced
+                
                 best_day = min(candidates, key=lambda d: daily_count[d])
+                
                 daily_load[best_day].append({
                     'codigo': client.get('codigo', ''),
                     'nombre': client['nombre_comercial'],
@@ -190,6 +212,8 @@ if st.button("🚀 Generar Plan de Visitas", type="primary"):
                     'observaciones': client.get('observaciones', '')
                 })
                 daily_count[best_day] += 1
+                daily_clients[best_day].add(client_id)
+                assigned_days.append(best_day)
         
         agenda = []
         for day in sorted(daily_load.keys()):
@@ -274,4 +298,4 @@ cols_to_show = [c for c in ['codigo', 'nombre_comercial', 'localidad', 'ruta', '
 if cols_to_show:
     st.dataframe(df[cols_to_show].head(300), use_container_width=True, height=250)
 
-st.caption("MVP para demostración. Acceso protegido. Incluye mapa aproximado por día.")
+st.caption("MVP para demostración. Acceso protegido. Sin clientes repetidos el mismo día. Incluye mapa aproximado por día.")
