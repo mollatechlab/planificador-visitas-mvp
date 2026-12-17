@@ -1,0 +1,981 @@
+"""Preparación, edición y exportación del maestro para la pantalla.
+
+La app de Streamlit llama a estas funciones. No leen `clientes_limpios.csv`
+salvo que se les pase esa ruta: los tests usan solo tablas ficticias.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import unicodedata
+from datetime import date, timedelta
+from io import BytesIO
+
+import pandas as pd
+
+from planificador import (
+    AYUDA_COLUMNAS,
+    COLUMNAS_AGENDA,
+    MATRIZ_FRECUENCIAS,
+    asignar_id_interno,
+    cuadrar_cobertura,
+    cupo_diario,
+    generar_plan,
+    normalizar_segmento,
+    preparar_clientes,
+    segmentar_clientes,
+    validar_filas,
+)
+
+OPCIONES_ACTUAL = ["A", "B", "C", "P"]
+OPCIONES_POTENCIAL = ["", "A", "B", "C"]
+ORDEN_ACTUAL = ["C", "P", "B", "A"]
+ORDEN_POTENCIAL = ["A", "B", "C"]
+
+ETIQUETAS_ESTRATEGIA = {
+    "Crecer (por defecto)": "crecer",
+    "Defender clientes A": "defender_a",
+}
+
+DIAS_LABORABLES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
+
+# Columnas que se recalculan al pintar. No se guardan en el maestro ni en la descarga.
+COLUMNAS_CALCULADAS = (
+    "dato_incompleto",
+    "segmento",
+    "visitas_recomendadas",
+    "avisos",
+    "freq_semanas",
+    "visitas_a_realizar",
+    "prioridad",
+    "_id_interno",
+    "_comercial",
+)
+
+COLUMNAS_SOLO_LECTURA = ("segmento", "visitas_recomendadas", "avisos", "_ref")
+
+COLUMNAS_TEXTO = (
+    "comercial",
+    "codigo",
+    "nombre_comercial",
+    "localidad",
+    "ruta",
+    "observaciones",
+)
+
+COLUMNAS_VISIBLES = (
+    "comercial",
+    "nombre_comercial",
+    "codigo",
+    "localidad",
+    "ruta",
+    "actual",
+    "potencial",
+    "segmento",
+    "visitas_recomendadas",
+    "visitas_manual",
+    "avisos",
+    "visitable",
+    "observaciones",
+)
+
+HOJAS_PLAN = ("Agenda", "Cuadre", "Faltantes")
+
+COLUMNAS_CUADRE = (
+    "Comercial",
+    "Clientes objetivo",
+    "Clientes cubiertos",
+    "Visitas objetivo",
+    "Visitas planificadas",
+    "Cuadra",
+    "Huecos disponibles",
+    "Saldo de huecos",
+    "% de carga",
+    "Estado",
+)
+
+COLUMNAS_FALTANTES = (
+    "Comercial",
+    "Cliente",
+    "Actual",
+    "Potencial",
+    "Visitas objetivo",
+    "Planificadas",
+    "Faltantes",
+)
+
+# Coordenadas aproximadas. La clave de búsqueda ignora mayúsculas y tildes.
+LOCALIDAD_COORDS = {
+    "VALENCIA": (39.4699, -0.3763),
+    "ALFAFAR": (39.4233, -0.3898),
+    "BENETUSER": (39.4250, -0.3961),
+    "CATARROJA": (39.4000, -0.4000),
+    "TORRENT": (39.4361, -0.4653),
+    "SILLA": (39.3619, -0.4122),
+    "PAIPORTA": (39.4281, -0.4177),
+    "MASSANASA": (39.4083, -0.3986),
+    "ALDAIA": (39.4639, -0.4606),
+    "PICASSENT": (39.3617, -0.4617),
+    "DENIA": (38.8408, 0.1057),
+    "GANDIA": (38.9667, -0.1833),
+    "ALCOY": (38.7055, -0.4743),
+    "CALPE": (38.6457, 0.0494),
+    "ALZIRA": (39.1517, -0.4350),
+    "CARLET": (39.2267, -0.5217),
+    "PATERNA": (39.5028, -0.4406),
+    "MISLATA": (39.4750, -0.4181),
+    "BURJASSOT": (39.5097, -0.4111),
+    "MANISES": (39.4917, -0.4611),
+    "QUART DE POBLET": (39.4833, -0.4417),
+    "CASTELLON": (39.9864, -0.0513),
+    "VILLAJOYOSA": (38.5072, -0.2328),
+    "BENICARLO": (40.4167, 0.4167),
+    "PEGO": (38.8417, -0.1167),
+    "OLIVA": (38.9194, -0.1214),
+    "BENIPARREL": (39.3833, -0.4111),
+    "ALCASSER": (39.3667, -0.4417),
+    "ALMUSSAFES": (39.2917, -0.4167),
+    "BENIFAIO": (39.2833, -0.4250),
+    "SEDAVI": (39.4250, -0.3833),
+    "MELIANA": (39.5278, -0.3486),
+    "PUZOL": (39.6167, -0.3000),
+    "MASSAMAGREL": (39.5667, -0.3333),
+    "RAFELBUNYOL": (39.5917, -0.3333),
+    "FOIOS": (39.5389, -0.3569),
+    "MUSEROS": (39.5667, -0.3417),
+    "VINAROZ": (40.4700, 0.4740),
+    "ALCOCÉBER": (40.2500, 0.2833),
+    "OROPESA": (40.0917, 0.1333),
+    "PEÑISCOLA": (40.3583, 0.4083),
+    "TORREBLANCA": (40.2167, 0.2000),
+}
+
+
+def _viernes_de_referencia():
+    dia = date(2026, 1, 1)
+    while dia.weekday() != 4:
+        dia += timedelta(days=1)
+    return dia
+
+
+_VIERNES = _viernes_de_referencia()
+
+
+def _vacio(valor):
+    if valor is None:
+        return True
+    if isinstance(valor, str):
+        return False
+    try:
+        return bool(pd.isna(valor))
+    except (TypeError, ValueError):
+        return False
+
+
+def _texto(valor):
+    if _vacio(valor):
+        return ""
+    if isinstance(valor, float) and valor.is_integer():
+        return str(int(valor))
+    if isinstance(valor, int) and not isinstance(valor, bool):
+        return str(valor)
+    texto = str(valor).strip()
+    if texto.lower() == "nan":
+        return ""
+    if texto.endswith(".0") and texto[:-2].isdigit():
+        return texto[:-2]
+    return texto
+
+
+def _ref_texto(valor):
+    texto = _texto(valor)
+    return "" if texto.lower() == "none" else texto
+
+
+def visitas_manual_o_vacio(valor):
+    """Entero ≥ 0, o vacío si no hay un número válido. El 0 se conserva."""
+    if isinstance(valor, bool) or _vacio(valor):
+        return pd.NA
+    if isinstance(valor, str):
+        texto = valor.strip().replace(",", ".")
+        if not texto:
+            return pd.NA
+        valor = texto
+    try:
+        numero = float(valor)
+    except (TypeError, ValueError):
+        return pd.NA
+    if math.isnan(numero) or numero < 0:
+        return pd.NA
+    return int(numero)
+
+
+def _visitable(valor):
+    if isinstance(valor, bool):
+        return valor
+    if _vacio(valor):
+        return True
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        if isinstance(valor, float) and math.isnan(valor):
+            return True
+        return bool(valor)
+    texto = str(valor).strip().casefold()
+    if texto in {"", "nan", "none"}:
+        return True
+    if texto in {"1", "true", "verdadero", "si", "sí", "yes", "y"}:
+        return True
+    if texto in {"0", "false", "falso", "no", "n"}:
+        return False
+    return True
+
+
+def ruta_csv_defecto():
+    """Ruta del maestro que se intenta abrir al arrancar.
+
+    `PLANIFICADOR_CSV` permite apuntar a otro fichero (los tests lo usan
+    para no abrir el maestro real).
+    """
+    return os.environ.get("PLANIFICADOR_CSV", "clientes_limpios.csv")
+
+
+def texto_cupo_viernes(max_visitas):
+    """Texto del cupo efectivo del viernes, con redondeo hacia abajo."""
+    cupo = cupo_diario(_VIERNES, int(max_visitas))
+    return f"Viernes: {cupo} visitas/día"
+
+
+def etiqueta_comercial(valor):
+    texto = _texto(valor)
+    return texto or "Sin comercial"
+
+
+def codigo_segmento(actual, potencial):
+    """Código combinado de solo lectura, por ejemplo `CA'`."""
+    actual_n = normalizar_segmento(actual)
+    potencial_n = normalizar_segmento(potencial)
+    if actual_n in OPCIONES_ACTUAL and potencial_n in {"A", "B", "C"}:
+        return f"{actual_n}{potencial_n}'"
+    if actual_n in OPCIONES_ACTUAL:
+        return actual_n
+    return ""
+
+
+def maestro_vacio():
+    columnas = [
+        "comercial",
+        "codigo",
+        "nombre_comercial",
+        "localidad",
+        "ruta",
+        "actual",
+        "potencial",
+        "visitable",
+        "observaciones",
+        "visitas_manual",
+        "_ref",
+    ]
+    return pd.DataFrame(columns=columnas)
+
+
+def _como_texto(df, columnas):
+    """Fuerza dtype de texto. Una tabla vacía no puede quedar como float."""
+    salida = df.copy()
+    for columna in columnas:
+        salida[columna] = salida[columna].astype("string").fillna("")
+    return salida
+
+
+def _quitar_calculadas(df):
+    quitar = [columna for columna in COLUMNAS_CALCULADAS if columna in df.columns]
+    if not quitar:
+        return df
+    return df.drop(columns=quitar)
+
+
+def normalizar_maestro(df):
+    """Copia con `actual` y `potencial` normalizados y el resto de campos editables.
+
+    No rellena `_ref`: una referencia vacía marca una fila nueva del editor.
+    """
+    if df is None:
+        return maestro_vacio()
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("El maestro tiene que ser una tabla.")
+    if df.empty and len(df.columns) == 0:
+        return maestro_vacio()
+
+    trabajo = _quitar_calculadas(df.copy())
+    segmentado = segmentar_clientes(trabajo)
+    if "dato_incompleto" in segmentado.columns:
+        segmentado = segmentado.drop(columns=["dato_incompleto"])
+
+    for columna in COLUMNAS_TEXTO:
+        if columna not in segmentado.columns:
+            segmentado[columna] = ""
+        else:
+            segmentado[columna] = [_texto(valor) for valor in segmentado[columna]]
+
+    segmentado["actual"] = [
+        valor if valor in OPCIONES_ACTUAL else ""
+        for valor in (normalizar_segmento(v) for v in segmentado["actual"])
+    ]
+    segmentado["potencial"] = [
+        valor if valor in {"A", "B", "C"} else ""
+        for valor in (normalizar_segmento(v) for v in segmentado["potencial"])
+    ]
+    if "visitable" not in segmentado.columns:
+        segmentado["visitable"] = True
+    segmentado["visitable"] = [_visitable(valor) for valor in segmentado["visitable"]]
+    if "visitas_manual" not in segmentado.columns:
+        segmentado["visitas_manual"] = pd.NA
+    segmentado["visitas_manual"] = [
+        visitas_manual_o_vacio(valor) for valor in segmentado["visitas_manual"]
+    ]
+    if "_ref" in segmentado.columns:
+        segmentado["_ref"] = [_ref_texto(valor) for valor in segmentado["_ref"]]
+    else:
+        segmentado["_ref"] = ""
+    segmentado = segmentado.reset_index(drop=True)
+    return _como_texto(
+        segmentado,
+        [columna for columna in (*COLUMNAS_TEXTO, "actual", "potencial", "_ref") if columna in segmentado.columns],
+    )
+
+
+def asegurar_refs(df):
+    """Copia con `_ref` única y no vacía en cada fila."""
+    salida = normalizar_maestro(df)
+    usados = set()
+    final = []
+    for valor in salida["_ref"]:
+        texto = _ref_texto(valor)
+        if texto and texto not in usados:
+            usados.add(texto)
+            final.append(texto)
+        else:
+            final.append(None)
+    cursor = 0
+    for indice, texto in enumerate(final):
+        if texto is not None:
+            continue
+        while f"f{cursor}" in usados:
+            cursor += 1
+        final[indice] = f"f{cursor}"
+        usados.add(f"f{cursor}")
+        cursor += 1
+    salida["_ref"] = final
+    return salida
+
+
+def _leer_frame(origen, nombre):
+    nombre_l = (nombre or "").lower()
+    if nombre_l.endswith(".csv"):
+        return pd.read_csv(origen)
+    if nombre_l.endswith((".xlsx", ".xls", ".xlsm")):
+        return pd.read_excel(origen)
+    raise ValueError("El maestro tiene que ser un CSV o un Excel (.csv, .xlsx, .xls).")
+
+
+def leer_tabla(origen, nombre=None):
+    """Lee un CSV o Excel y lo deja listo para editar (`actual`, `potencial`, refs)."""
+    if nombre is None:
+        if isinstance(origen, (str, os.PathLike)):
+            nombre = os.fspath(origen)
+        else:
+            nombre = getattr(origen, "name", "") or ""
+    frame = _leer_frame(origen, nombre)
+    if "_ref" in frame.columns:
+        frame = frame.drop(columns=["_ref"])
+    return asegurar_refs(frame)
+
+
+def cargar_maestro_inicial():
+    """Maestro de arranque: el CSV por defecto si existe; si no, una tabla vacía."""
+    ruta = ruta_csv_defecto()
+    if ruta and os.path.isfile(ruta):
+        return leer_tabla(ruta)
+    return asegurar_refs(maestro_vacio())
+
+
+def opciones_comercial(df):
+    maestro = normalizar_maestro(df)
+    if maestro.empty:
+        return ["Todos"]
+    nombres = sorted({etiqueta_comercial(valor) for valor in maestro["comercial"]})
+    return ["Todos", *nombres]
+
+
+def configuracion_columnas():
+    """Descripción de columnas del editor, sin depender de Streamlit.
+
+    `help` de actual y potencial reutiliza `AYUDA_COLUMNAS`.
+    """
+    return {
+        "comercial": {"tipo": "texto", "label": "Comercial", "editable": True, "width": "small"},
+        "codigo": {"tipo": "texto", "label": "Código", "editable": True, "width": "small"},
+        "nombre_comercial": {
+            "tipo": "texto",
+            "label": "Nombre comercial",
+            "editable": True,
+            "width": "medium",
+        },
+        "localidad": {"tipo": "texto", "label": "Localidad", "editable": True, "width": "small"},
+        "ruta": {"tipo": "texto", "label": "Ruta", "editable": True, "width": "small"},
+        "actual": {
+            "tipo": "select",
+            "label": "Actual",
+            "editable": True,
+            "width": "small",
+            "opciones": list(OPCIONES_ACTUAL),
+            "help": AYUDA_COLUMNAS["actual"],
+            "required": False,
+        },
+        "potencial": {
+            "tipo": "select",
+            "label": "Potencial",
+            "editable": True,
+            "width": "small",
+            "opciones": list(OPCIONES_POTENCIAL),
+            "help": AYUDA_COLUMNAS["potencial"],
+            "required": False,
+            "default": "",
+        },
+        "segmento": {
+            "tipo": "texto",
+            "label": "Segmento",
+            "editable": False,
+            "width": "small",
+            "help": "Código combinado, solo lectura (por ejemplo CA'). Se cambia editando Actual y Potencial.",
+        },
+        "visitable": {
+            "tipo": "bool",
+            "label": "Visitable",
+            "editable": True,
+            "default": True,
+            "width": "small",
+        },
+        "observaciones": {
+            "tipo": "texto",
+            "label": "Observaciones",
+            "editable": True,
+            "width": "medium",
+        },
+        "visitas_recomendadas": {
+            "tipo": "numero",
+            "label": "Visitas recomendadas",
+            "editable": False,
+            "width": "small",
+            "help": "Calculadas con la matriz y el horizonte. No se editan.",
+        },
+        "visitas_manual": {
+            "tipo": "numero",
+            "label": "Visitas manual",
+            "editable": True,
+            "width": "small",
+            "min": 0,
+            "step": 1,
+            "help": "Vacío: se usa la recomendada. 0: este cliente no quiere visitas.",
+        },
+        "avisos": {
+            "tipo": "texto",
+            "label": "Avisos",
+            "editable": False,
+            "width": "medium",
+            "help": "Duplicados de código o de nombre comercial, y P sin potencial.",
+        },
+    }
+
+
+def orden_columnas(df):
+    preferidas = [columna for columna in COLUMNAS_VISIBLES if columna in df.columns]
+    resto = [
+        columna
+        for columna in df.columns
+        if columna not in preferidas and columna != "_ref"
+    ]
+    columnas = preferidas + resto
+    if "_ref" in df.columns:
+        columnas.append("_ref")
+    return columnas
+
+
+def vista_editor(df, horizonte, matriz=None, comercial="Todos"):
+    """Tabla del editor: segmentos, visitas recomendadas y avisos de `validar_filas`.
+
+    `segmento`, `visitas_recomendadas` y `avisos` son de presentación.
+    """
+    completo = asegurar_refs(df)
+    matriz_eff = dict(MATRIZ_FRECUENCIAS if matriz is None else matriz)
+    preparados = preparar_clientes(
+        completo,
+        horizonte,
+        matriz_frecuencias=matriz_eff,
+        modelo="matriz",
+    )
+    avisos = validar_filas(completo)
+    vista = completo.copy()
+    vista["segmento"] = [
+        codigo_segmento(actual, potencial)
+        for actual, potencial in zip(vista["actual"], vista["potencial"])
+    ]
+    vista["visitas_recomendadas"] = [
+        int(valor) for valor in preparados["visitas_recomendadas"]
+    ]
+    vista["visitas_manual"] = pd.to_numeric(vista["visitas_manual"], errors="coerce")
+    vista["visitable"] = vista["visitable"].astype(bool)
+    vista["avisos"] = ["" if _vacio(valor) else str(valor) for valor in avisos["mensajes"]]
+    if comercial not in (None, "Todos"):
+        mask = vista["comercial"].map(etiqueta_comercial).eq(comercial)
+        vista = vista.loc[mask].copy()
+    vista = vista.reset_index(drop=True)
+    vista = _como_texto(
+        vista,
+        [
+            columna
+            for columna in (
+                *COLUMNAS_TEXTO,
+                "actual",
+                "potencial",
+                "segmento",
+                "avisos",
+                "_ref",
+            )
+            if columna in vista.columns
+        ],
+    )
+    if "visitas_recomendadas" in vista.columns:
+        vista["visitas_recomendadas"] = pd.to_numeric(
+            vista["visitas_recomendadas"], errors="coerce"
+        )
+    if "visitas_manual" in vista.columns:
+        vista["visitas_manual"] = pd.to_numeric(vista["visitas_manual"], errors="coerce")
+    if "visitable" in vista.columns:
+        vista["visitable"] = vista["visitable"].astype(bool)
+    return vista.loc[:, orden_columnas(vista)]
+
+
+def _valores_iguales(izq, der):
+    def firma(valor):
+        if isinstance(valor, bool):
+            return ("b", valor)
+        if _vacio(valor):
+            return ("n", None)
+        if isinstance(valor, int) and not isinstance(valor, bool):
+            return ("num", float(valor))
+        if isinstance(valor, float):
+            if math.isnan(valor):
+                return ("n", None)
+            return ("num", float(valor))
+        return ("s", str(valor))
+
+    return firma(izq) == firma(der)
+
+
+def maestros_iguales(izq, der):
+    """True si el contenido editable coincide. Ignora `_ref` y columnas calculadas."""
+    aa = normalizar_maestro(izq)
+    bb = normalizar_maestro(der)
+    if len(aa) != len(bb):
+        return False
+    columnas = sorted(
+        (
+            set(aa.columns) | set(bb.columns)
+        )
+        - set(COLUMNAS_CALCULADAS)
+        - {"_ref"}
+    )
+    for columna in columnas:
+        if columna not in aa.columns or columna not in bb.columns:
+            return False
+        for valor_a, valor_b in zip(aa[columna], bb[columna]):
+            if not _valores_iguales(valor_a, valor_b):
+                return False
+    return True
+
+
+def aplicar_edicion(maestro, editado, comercial="Todos"):
+    """Incorpora el resultado del editor al maestro completo.
+
+    Con un comercial concreto solo se sustituyen sus filas: el resto se conserva.
+    Una fila nueva sin comercial hereda el comercial seleccionado.
+    """
+    base = asegurar_refs(maestro)
+    if comercial in (None, "Todos"):
+        refs_mostrados = set(base["_ref"])
+    else:
+        mask = base["comercial"].map(etiqueta_comercial).eq(comercial)
+        refs_mostrados = set(base.loc[mask, "_ref"])
+
+    if editado is None or len(editado) == 0:
+        cambios = []
+    else:
+        cambios = normalizar_maestro(editado).to_dict(orient="records")
+
+    nuevos = []
+    editados_por_ref = {}
+    for registro in cambios:
+        ref = _ref_texto(registro.get("_ref", ""))
+        registro["_ref"] = ref
+        if ref and ref in refs_mostrados:
+            editados_por_ref[ref] = registro
+        else:
+            registro["_ref"] = ""
+            if (
+                comercial not in (None, "Todos", "Sin comercial")
+                and etiqueta_comercial(registro.get("comercial", "")) == "Sin comercial"
+            ):
+                registro["comercial"] = comercial
+            nuevos.append(registro)
+
+    filas = []
+    for _, row in base.iterrows():
+        ref = row["_ref"]
+        if ref not in refs_mostrados:
+            filas.append(row.to_dict())
+        elif ref in editados_por_ref:
+            filas.append(editados_por_ref[ref])
+    filas.extend(nuevos)
+    if not filas:
+        return asegurar_refs(maestro_vacio())
+    return asegurar_refs(pd.DataFrame(filas))
+
+
+def matriz_a_tabla(matriz=None):
+    """Tabla editable actual × potencial, en semanas."""
+    origen = dict(MATRIZ_FRECUENCIAS if matriz is None else matriz)
+    filas = []
+    for actual in ORDEN_ACTUAL:
+        fila = {"actual": actual}
+        for potencial in ORDEN_POTENCIAL:
+            fila[potencial] = int(origen[(actual, potencial)])
+        filas.append(fila)
+    return pd.DataFrame(filas)
+
+
+def tabla_a_matriz(tabla, base=None):
+    """Vuelve a la matriz del motor. Un valor inválido recupera el de la base."""
+    origen = dict(MATRIZ_FRECUENCIAS if base is None else base)
+    matriz = {}
+    if tabla is not None and len(tabla):
+        for _, row in tabla.iterrows():
+            actual = normalizar_segmento(row["actual"]) if "actual" in row.index else ""
+            if actual not in ORDEN_ACTUAL:
+                continue
+            for potencial in ORDEN_POTENCIAL:
+                numero = visitas_manual_o_vacio(row[potencial]) if potencial in row.index else pd.NA
+                if _vacio(numero) or int(numero) < 1:
+                    matriz[(actual, potencial)] = int(origen[(actual, potencial)])
+                else:
+                    matriz[(actual, potencial)] = int(numero)
+    for par, semanas in origen.items():
+        matriz.setdefault(par, int(semanas))
+    return matriz
+
+
+def _parametros_plan(
+    horizonte,
+    max_visitas,
+    agrupar_ruta,
+    fecha_inicio,
+    dias,
+    matriz,
+    estrategia,
+):
+    if dias is None:
+        dias = list(DIAS_LABORABLES)
+    if fecha_inicio is None:
+        fecha_inicio = date.today()
+    return dict(
+        freq_map=None,
+        horizon_weeks=int(horizonte),
+        max_visits_day=int(max_visitas),
+        prefer_routes=bool(agrupar_ruta),
+        start_date=fecha_inicio,
+        working_days=list(dias),
+        matriz_frecuencias=dict(MATRIZ_FRECUENCIAS if matriz is None else matriz),
+        estrategia=estrategia,
+        modelo="matriz",
+    )
+
+
+def generar_agendas(
+    df,
+    horizonte,
+    max_visitas,
+    agrupar_ruta,
+    fecha_inicio,
+    dias,
+    matriz=None,
+    estrategia="crecer",
+):
+    """Una agenda por comercial (cada uno con su propio cupo) y las concatena.
+
+    Devuelve None si ningún grupo tiene clientes planificables.
+    """
+    # Se conserva el índice: el id interno del plan y el del cuadre salen de él.
+    if "actual" not in df.columns or "potencial" not in df.columns:
+        maestro = normalizar_maestro(df)
+    else:
+        maestro = df
+    if maestro.empty:
+        return None
+    params = _parametros_plan(
+        horizonte, max_visitas, agrupar_ruta, fecha_inicio, dias, matriz, estrategia
+    )
+    grupos = {}
+    for indice, row in maestro.iterrows():
+        grupos.setdefault(etiqueta_comercial(row["comercial"]), []).append(indice)
+
+    partes = []
+    alguno = False
+    for nombre in sorted(grupos):
+        sub = maestro.loc[grupos[nombre]]
+        agenda = generar_plan(sub, **params)
+        if agenda is None:
+            continue
+        alguno = True
+        if not agenda.empty:
+            partes.append(agenda)
+    if not alguno:
+        return None
+    if not partes:
+        return pd.DataFrame(columns=COLUMNAS_AGENDA)
+    return pd.concat(partes, ignore_index=True)
+
+
+def _fila_cuadre(nombre, bloque):
+    cobertura = bloque["cobertura"]
+    capacidad = bloque["capacidad"]
+    porcentaje = capacidad["porcentaje_carga"]
+    if porcentaje == float("inf") or (isinstance(porcentaje, float) and math.isnan(porcentaje)):
+        porcentaje_visible = None
+    else:
+        porcentaje_visible = round(float(porcentaje), 1)
+    return {
+        "Comercial": nombre,
+        "Clientes objetivo": cobertura["clientes_objetivo"],
+        "Clientes cubiertos": cobertura["clientes_cubiertos"],
+        "Visitas objetivo": cobertura["visitas_objetivo"],
+        "Visitas planificadas": cobertura["visitas_planificadas"],
+        "Cuadra": "Sí" if cobertura["cuadra"] else "No",
+        "Huecos disponibles": capacidad["huecos_disponibles"],
+        "Saldo de huecos": capacidad["saldo"],
+        "% de carga": porcentaje_visible,
+        "Estado": capacidad["estado"],
+    }
+
+
+def tabla_resumen_cuadre(cuadre):
+    filas = [
+        _fila_cuadre(nombre, bloque) for nombre, bloque in cuadre["por_comercial"].items()
+    ]
+    filas.append(_fila_cuadre("Total", cuadre["resumen"]))
+    return pd.DataFrame(filas, columns=list(COLUMNAS_CUADRE))
+
+
+def tabla_faltantes(df, cuadre, horizonte, matriz=None, estrategia="crecer"):
+    """Qué falta, con actual y potencial, solo de los comerciales que no cuadran."""
+    matriz_eff = dict(MATRIZ_FRECUENCIAS if matriz is None else matriz)
+    if "actual" not in df.columns or "potencial" not in df.columns:
+        base = normalizar_maestro(df)
+    else:
+        base = df
+    preparados = asignar_id_interno(
+        preparar_clientes(
+            base,
+            horizonte,
+            matriz_frecuencias=matriz_eff,
+            estrategia=estrategia,
+            modelo="matriz",
+        )
+    )
+    por_id = {row["_id_interno"]: row for _, row in preparados.iterrows()}
+    filas = []
+    for _nombre, bloque in cuadre["por_comercial"].items():
+        if bloque["cobertura"]["cuadra"]:
+            continue
+        for item in bloque["cobertura"]["faltantes"]:
+            origen = por_id.get(item["id_interno"])
+            filas.append(
+                {
+                    "Comercial": item["comercial"],
+                    "Cliente": item["nombre"],
+                    "Actual": "" if origen is None else origen["actual"],
+                    "Potencial": "" if origen is None else origen["potencial"],
+                    "Visitas objetivo": item["visitas_objetivo"],
+                    "Planificadas": item["visitas_planificadas"],
+                    "Faltantes": item["visitas_faltantes"],
+                }
+            )
+    return pd.DataFrame(filas, columns=list(COLUMNAS_FALTANTES))
+
+
+def planificar(
+    df,
+    *,
+    comercial="Todos",
+    horizonte=12,
+    max_visitas=8,
+    agrupar_ruta=True,
+    fecha_inicio=None,
+    dias=None,
+    matriz=None,
+    estrategia="crecer",
+):
+    """Plan en modo matriz, más el cuadre y la tabla de faltantes."""
+    maestro = asegurar_refs(df)
+    if comercial not in (None, "Todos"):
+        mask = maestro["comercial"].map(etiqueta_comercial).eq(comercial)
+        universo = maestro.loc[mask].copy()
+    else:
+        universo = maestro
+    if dias is None:
+        dias = list(DIAS_LABORABLES)
+    if universo.empty:
+        agenda = None
+    else:
+        agenda = generar_agendas(
+            universo,
+            horizonte,
+            max_visitas,
+            agrupar_ruta,
+            fecha_inicio,
+            dias,
+            matriz,
+            estrategia,
+        )
+    params = _parametros_plan(
+        horizonte,
+        max_visitas,
+        agrupar_ruta,
+        fecha_inicio,
+        dias if dias else [],
+        matriz,
+        estrategia,
+    )
+    cuadre = cuadrar_cobertura(
+        universo if not universo.empty else maestro.iloc[0:0],
+        agenda if isinstance(agenda, pd.DataFrame) else pd.DataFrame(),
+        horizon_weeks=params["horizon_weeks"],
+        max_visits_day=params["max_visits_day"],
+        start_date=params["start_date"],
+        working_days=params["working_days"],
+        freq_map=None,
+        matriz_frecuencias=params["matriz_frecuencias"],
+        estrategia=estrategia,
+        modelo="matriz",
+    )
+    return {
+        "agenda": agenda,
+        "cuadre": cuadre,
+        "resumen": tabla_resumen_cuadre(cuadre),
+        "faltantes": tabla_faltantes(
+            universo if not universo.empty else maestro.iloc[0:0],
+            cuadre,
+            params["horizon_weeks"],
+            params["matriz_frecuencias"],
+            estrategia,
+        ),
+        "universo": universo.reset_index(drop=True),
+    }
+
+
+def columnas_exportacion(df):
+    maestro = normalizar_maestro(df)
+    ordenadas = [
+        columna
+        for columna in (
+            "comercial",
+            "codigo",
+            "nombre_comercial",
+            "localidad",
+            "ruta",
+            "actual",
+            "potencial",
+            "visitable",
+            "observaciones",
+            "visitas_manual",
+        )
+        if columna in maestro.columns
+    ]
+    resto = [
+        columna
+        for columna in maestro.columns
+        if columna not in ordenadas and columna != "_ref" and columna not in COLUMNAS_CALCULADAS
+    ]
+    return maestro.loc[:, ordenadas + resto]
+
+
+def exportar_maestro_csv(df):
+    return columnas_exportacion(df).to_csv(index=False).encode("utf-8-sig")
+
+
+def exportar_maestro_excel(df):
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        columnas_exportacion(df).to_excel(writer, sheet_name="Clientes", index=False)
+    return buffer.getvalue()
+
+
+def exportar_plan_excel(agenda, resumen, faltantes):
+    """Libro con las hojas Agenda, Cuadre y Faltantes."""
+    if not isinstance(agenda, pd.DataFrame):
+        agenda = pd.DataFrame(columns=COLUMNAS_AGENDA)
+    if not isinstance(resumen, pd.DataFrame):
+        resumen = pd.DataFrame(columns=list(COLUMNAS_CUADRE))
+    if not isinstance(faltantes, pd.DataFrame):
+        faltantes = pd.DataFrame(columns=list(COLUMNAS_FALTANTES))
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        agenda.to_excel(writer, sheet_name="Agenda", index=False)
+        resumen.to_excel(writer, sheet_name="Cuadre", index=False)
+        faltantes.to_excel(writer, sheet_name="Faltantes", index=False)
+    return buffer.getvalue()
+
+
+def _sin_tildes(texto):
+    descompuesto = unicodedata.normalize("NFD", texto)
+    return "".join(caracter for caracter in descompuesto if unicodedata.category(caracter) != "Mn")
+
+
+def _clave_localidad(localidad):
+    if _vacio(localidad):
+        return ""
+    return _sin_tildes(str(localidad).strip().upper())
+
+
+_COORD_POR_CLAVE = {_clave_localidad(nombre): coords for nombre, coords in LOCALIDAD_COORDS.items()}
+
+
+def coordenadas_localidad(localidad):
+    """Coordenadas de la localidad, tolerando mayúsculas y tildes."""
+    return _COORD_POR_CLAVE.get(_clave_localidad(localidad))
+
+
+def filas_mapa(agenda, fecha):
+    """Puntos del día. No falla si falta la columna Ruta."""
+    if not isinstance(agenda, pd.DataFrame) or agenda.empty or "Fecha" not in agenda.columns:
+        return []
+    dia = agenda.loc[agenda["Fecha"] == fecha]
+    filas = []
+    for _, row in dia.iterrows():
+        localidad = row["Localidad"] if "Localidad" in row.index else None
+        coords = coordenadas_localidad(localidad)
+        if not coords:
+            continue
+        filas.append(
+            {
+                "lat": coords[0],
+                "lon": coords[1],
+                "Cliente": "" if "Cliente" not in row.index else row["Cliente"],
+                "Localidad": "" if _vacio(localidad) else localidad,
+                "Tipo": "" if "Tipo" not in row.index else row["Tipo"],
+                "Ruta": "" if "Ruta" not in row.index else row["Ruta"],
+            }
+        )
+    return filas
+
+
+def columnas_orden_dia(agenda):
+    return [columna for columna in ("Cliente", "Localidad", "Ruta", "Tipo") if columna in agenda.columns]
