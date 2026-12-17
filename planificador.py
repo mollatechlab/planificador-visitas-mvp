@@ -1,18 +1,124 @@
 """Planificación de visitas comerciales.
 
-Las reglas de «un cliente no sale más de una vez el mismo día» y de
-espaciado usan un identificador interno por fila. La columna `codigo` no
-sirve como clave: si falta, `str` de ese valor es la cadena 'nan' (todos
-los clientes sin código colapsan en uno) y algunos códigos están repetidos
-entre clientes distintos.
+La regla de «un cliente no sale más de una vez el mismo día» usa un
+identificador interno por fila. La columna `codigo` no sirve como clave:
+si falta, varios clientes colapsarían en el mismo id, y un código repetido
+entre clientes distintos haría lo mismo.
+
+Segmentación en dos ejes:
+
+- `actual`: A, B o C (ya es cliente) o P (todavía no lo es).
+- `potencial`: A, B o C (a qué tipo podría llegar), o vacío si falta.
+
+`generar_plan` sigue aceptando la llamada de `app.py` (`freq_map` por
+A/B/C/P). Con esa llamada se mantienen las frecuencias y la prioridad
+anteriores. El cupo del viernes a la mitad se aplica siempre, porque el
+reparto es el mismo. El modelo de matriz se activa con columnas
+`actual`/`potencial`, con códigos con prima (`CA'`, `AC'`…) o pidiendo
+`modelo="matriz"`.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import math
 
 import numpy as np
 import pandas as pd
 
 PRIORITY_MAP = {"A": 1, "B": 2, "C": 3, "P": 4}
+
+# (actual, potencial) -> semanas entre visitas. Editable por parámetro.
+MATRIZ_FRECUENCIAS = {
+    ("C", "A"): 2,
+    ("P", "A"): 3,
+    ("B", "A"): 3,
+    ("A", "A"): 4,
+    ("C", "B"): 4,
+    ("P", "B"): 5,
+    ("B", "B"): 6,
+    ("A", "B"): 6,
+    ("C", "C"): 10,
+    ("B", "C"): 10,
+    ("P", "C"): 12,
+    ("A", "C"): 12,
+}
+
+# Menor número = se planifica antes. Los empates se deshacen por ruta y nombre.
+PRIORIDAD_CRECER = {
+    ("C", "A"): 1,
+    ("P", "A"): 1,
+    ("B", "A"): 2,
+    ("A", "A"): 2,
+    ("C", "B"): 3,
+    ("P", "B"): 3,
+    ("B", "B"): 4,
+    ("A", "B"): 5,
+    ("C", "C"): 6,
+    ("B", "C"): 6,
+    ("P", "C"): 6,
+    ("A", "C"): 6,
+}
+
+# Igual que crecer, pero AA' pasa por delante de la captación CA'/PA'.
+PRIORIDAD_DEFENDER_A = {
+    ("A", "A"): 1,
+    ("C", "A"): 2,
+    ("P", "A"): 2,
+    ("B", "A"): 3,
+    ("C", "B"): 4,
+    ("P", "B"): 4,
+    ("B", "B"): 5,
+    ("A", "B"): 6,
+    ("C", "C"): 7,
+    ("B", "C"): 7,
+    ("P", "C"): 7,
+    ("A", "C"): 7,
+}
+
+AYUDA_ACTUAL = (
+    "Situación actual del cliente: A, B o C si ya compra; "
+    "P si todavía no es cliente."
+)
+AYUDA_POTENCIAL = (
+    "Potencial previsto: A, B o C, el tipo de cliente al que podría llegar. "
+    "Vacío si aún no se ha estimado."
+)
+AYUDA_COLUMNAS = {"actual": AYUDA_ACTUAL, "potencial": AYUDA_POTENCIAL}
+
+MENSAJE_INCOMPLETO = (
+    "Dato incompleto: este P no tiene potencial. Pendiente de rellenar."
+)
+MENSAJE_CODIGO_DUP = (
+    "Código duplicado. Corrígelo: cada cliente tiene que llevar un código distinto."
+)
+MENSAJE_NOMBRE_DUP = (
+    "Nombre comercial duplicado. Corrígelo para no mezclar clientes distintos."
+)
+
+DIAS_SEMANA = [
+    "Lunes",
+    "Martes",
+    "Miércoles",
+    "Jueves",
+    "Viernes",
+    "Sábado",
+    "Domingo",
+]
+
+COLUMNAS_AGENDA = [
+    "Fecha",
+    "Día",
+    "Código",
+    "Cliente",
+    "Localidad",
+    "Ruta",
+    "Tipo",
+    "Observaciones",
+    "_id_interno",
+]
+
+_COMILLAS = str.maketrans("", "", "'´’‘′\"`")
+_SEGMENTOS = set("ABCP")
+_POTENCIALES = set("ABC")
 
 
 def id_interno_cliente(indice, ocurrencia=0):
@@ -39,115 +145,677 @@ def asignar_id_interno(df):
     return out
 
 
-def generar_plan(
-    df,
-    freq_map,
-    horizon_weeks,
-    max_visits_day,
-    prefer_routes,
-    start_date,
-    working_days,
-):
-    """Devuelve la agenda, o None si no hay clientes visitables A/B/C/P."""
-    visitables = df[df.get("visitable", True) == True].copy()
-    visitables = visitables[visitables["tipo"].isin(["A", "B", "C", "P"])]
+def _vacio(valor):
+    if valor is None:
+        return True
+    if isinstance(valor, str):
+        return False
+    try:
+        return bool(pd.isna(valor))
+    except (TypeError, ValueError):
+        return False
 
-    if visitables.empty:
+
+def normalizar_segmento(valor):
+    """Mayúsculas, sin espacios ni comillas. Vacío si el valor viene nulo."""
+    if _vacio(valor):
+        return ""
+    texto = str(valor).upper().translate(_COMILLAS)
+    return "".join(texto.split())
+
+
+def interpretar_codigo_segmento(valor):
+    """Lee un código suelto o con prima.
+
+    Devuelve `(actual, potencial, clase)` con clase `vacio`, `simple`,
+    `par` o `invalido`. En un simple A/B/C el potencial es el mismo valor;
+    en P simple el potencial queda vacío.
+    """
+    token = normalizar_segmento(valor)
+    if not token:
+        return "", "", "vacio"
+    if len(token) == 1 and token in _SEGMENTOS:
+        if token == "P":
+            return "P", "", "simple"
+        return token, token, "simple"
+    if len(token) == 2 and token[0] in _SEGMENTOS and token[1] in _POTENCIALES:
+        return token[0], token[1], "par"
+    return "", "", "invalido"
+
+
+def _potencial_explicito(valor):
+    token = normalizar_segmento(valor)
+    if token in _POTENCIALES:
+        return token
+    if len(token) == 2 and token[0] in _SEGMENTOS and token[1] in _POTENCIALES:
+        return token[1]
+    return ""
+
+
+def _segmento_fila(row, columnas):
+    """Resuelve `(actual, potencial, dato_incompleto)` sin inventar el potencial de un P."""
+    if "actual" in columnas and "potencial" in columnas:
+        actual = normalizar_segmento(row["actual"])
+        potencial = normalizar_segmento(row["potencial"])
+        if actual not in _SEGMENTOS:
+            actual = ""
+        if potencial not in _POTENCIALES:
+            potencial = ""
+        return actual, potencial, actual == "P" and potencial == ""
+
+    tipo_a, tipo_p, tipo_clase = (
+        interpretar_codigo_segmento(row["tipo"]) if "tipo" in columnas else ("", "", "vacio")
+    )
+    cli_a, cli_p, cli_clase = (
+        interpretar_codigo_segmento(row["tipo_cliente"])
+        if "tipo_cliente" in columnas
+        else ("", "", "vacio")
+    )
+    prima = _potencial_explicito(row["tipo_prima"]) if "tipo_prima" in columnas else ""
+
+    if tipo_clase in {"simple", "par"}:
+        actual = tipo_a
+    elif cli_clase in {"simple", "par"}:
+        actual = cli_a
+    else:
+        actual = ""
+
+    if prima:
+        potencial = prima
+    elif cli_clase == "par":
+        potencial = cli_p
+    elif tipo_clase == "par":
+        potencial = tipo_p
+    elif actual in _POTENCIALES:
+        # A, B o C sin prima: el potencial previsto es el actual.
+        potencial = actual
+    else:
+        potencial = ""
+
+    return actual, potencial, actual == "P" and potencial == ""
+
+
+def segmentar_clientes(df):
+    """Copia con `actual`, `potencial` y `dato_incompleto`. No modifica `df`."""
+    out = df.copy()
+    columnas = set(df.columns)
+    actuales = []
+    potenciales = []
+    incompletos = []
+    for _, row in df.iterrows():
+        actual, potencial, incompleto = _segmento_fila(row, columnas)
+        actuales.append(actual)
+        potenciales.append(potencial)
+        incompletos.append(incompleto)
+    out["actual"] = actuales
+    out["potencial"] = potenciales
+    out["dato_incompleto"] = incompletos
+    return out
+
+
+def mapa_de_prioridad(estrategia="crecer", prioridades=None):
+    """Mapa `(actual, potencial) -> rango`. Un número más bajo se visita antes.
+
+    `prioridades`, si se pasa, sustituye a la estrategia. Las parejas que no
+    estén en el mapa quedan al final.
+    """
+    if prioridades is not None:
+        return {tuple(clave): int(rango) for clave, rango in prioridades.items()}
+    if estrategia == "crecer":
+        return dict(PRIORIDAD_CRECER)
+    if estrategia == "defender_a":
+        return dict(PRIORIDAD_DEFENDER_A)
+    raise ValueError(
+        f"Estrategia desconocida: {estrategia!r}. Usa 'crecer' o 'defender_a'."
+    )
+
+
+def _modo_legado(df, freq_map, matriz_frecuencias, modelo):
+    """True si hay que respetar la llamada actual de app.py (freq_map por tipo)."""
+    if modelo == "legado":
+        return True
+    if modelo == "matriz":
+        return False
+    if matriz_frecuencias is not None:
+        return False
+    if freq_map is None:
+        return False
+    if "actual" in df.columns and "potencial" in df.columns:
+        return False
+    if "tipo" in df.columns:
+        for valor in df["tipo"]:
+            _, _, clase = interpretar_codigo_segmento(valor)
+            if clase == "par":
+                return False
+    return True
+
+
+def _numero_visita(valor):
+    """Entero >= 0, o None si está vacío o no es un número válido.
+
+    El 0 es válido: ese cliente no quiere visitas.
+    """
+    if isinstance(valor, bool) or _vacio(valor):
         return None
+    if isinstance(valor, str):
+        texto = valor.strip().replace(",", ".")
+        if not texto:
+            return None
+        valor = texto
+    try:
+        numero = float(valor)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(numero) or numero < 0:
+        return None
+    return int(numero)
 
-    visitables["freq_semanas"] = visitables["tipo"].map(freq_map)
-    visitables["visitas_necesarias"] = np.ceil(
-        horizon_weeks / visitables["freq_semanas"]
-    ).astype(int)
-    visitables["prioridad"] = visitables["tipo"].map(PRIORITY_MAP)
-    visitables = visitables.sort_values(["prioridad", "ruta", "nombre_comercial"])
-    visitables = asignar_id_interno(visitables)
 
-    day_names = [
-        "Lunes",
-        "Martes",
-        "Miércoles",
-        "Jueves",
-        "Viernes",
-        "Sábado",
-        "Domingo",
-    ]
-    working_indices = [day_names.index(d) for d in working_days]
+def _visita_manual(row):
+    """`visitas_manual` manda; si está vacía, se mira `visitas_objetivo`."""
+    if "visitas_manual" in row.index:
+        manual = _numero_visita(row["visitas_manual"])
+        if manual is not None:
+            return manual
+    if "visitas_objetivo" in row.index:
+        return _numero_visita(row["visitas_objetivo"])
+    return None
 
-    plan_days = []
-    current = datetime.combine(start_date, datetime.min.time())
-    while len(plan_days) < horizon_weeks * len(working_days):
-        if current.weekday() in working_indices:
-            plan_days.append(current)
-        current += timedelta(days=1)
-        if len(plan_days) > 250:
+
+def _visitas_recomendadas(horizon_weeks, freq):
+    if freq is None or (isinstance(freq, float) and math.isnan(freq)):
+        return 0
+    try:
+        if pd.isna(freq) or float(freq) <= 0:
+            return 0
+    except TypeError:
+        return 0
+    return int(math.ceil(float(horizon_weeks) / float(freq)))
+
+
+def preparar_clientes(
+    df,
+    horizon_weeks,
+    freq_map=None,
+    *,
+    matriz_frecuencias=None,
+    estrategia="crecer",
+    prioridades=None,
+    modelo=None,
+):
+    """Copia segmentada con frecuencia, visitas recomendadas y visitas a realizar.
+
+    En modo matriz, `visitas_recomendadas` solo se calcula con `(actual,
+    potencial)` completo. Un número en `visitas_manual` o `visitas_objetivo`
+    (0 incluido) sustituye a la recomendada; si está vacío, se usa la
+    recomendada. En modo legado (la llamada de `app.py`) la frecuencia sale
+    de `freq_map` por `tipo`, también para los P.
+    """
+    legado = _modo_legado(df, freq_map, matriz_frecuencias, modelo)
+    out = segmentar_clientes(df)
+    matriz = dict(MATRIZ_FRECUENCIAS if matriz_frecuencias is None else matriz_frecuencias)
+    prioridades_map = {} if legado else mapa_de_prioridad(estrategia, prioridades)
+    freq_map = freq_map or {}
+
+    frecuencias = []
+    recomendadas = []
+    realizar = []
+    rangos = []
+    for _, row in out.iterrows():
+        freq = np.nan
+        rango = 99
+        if legado:
+            tipo = normalizar_segmento(row["tipo"]) if "tipo" in out.columns else ""
+            if tipo in freq_map and tipo in _SEGMENTOS:
+                freq = freq_map[tipo]
+                rango = PRIORITY_MAP.get(tipo, 99)
+        else:
+            par = (row["actual"], row["potencial"])
+            if par in matriz and not row["dato_incompleto"]:
+                freq = matriz[par]
+                rango = prioridades_map.get(par, 99)
+        recomendada = _visitas_recomendadas(horizon_weeks, freq)
+        manual = _visita_manual(row)
+        frecuencias.append(freq)
+        recomendadas.append(recomendada)
+        realizar.append(recomendada if manual is None else manual)
+        rangos.append(rango)
+
+    out["freq_semanas"] = frecuencias
+    out["visitas_recomendadas"] = recomendadas
+    out["visitas_a_realizar"] = realizar
+    out["prioridad"] = rangos
+    return out
+
+
+def _norm_codigo(valor):
+    if _vacio(valor):
+        return ""
+    texto = str(valor).strip()
+    return "" if texto == "" or texto.lower() == "nan" else texto
+
+
+def _norm_nombre(valor):
+    if _vacio(valor):
+        return ""
+    return " ".join(str(valor).split()).casefold()
+
+
+def validar_filas(df):
+    """Avisos y errores por fila. No modifica `df`.
+
+    - P sin potencial: dato incompleto, pendiente de rellenar.
+    - `codigo` repetido (se ignoran vacíos y nulos): error en cada fila afectada.
+    - `nombre_comercial` repetido, sin distinguir mayúsculas ni espacios de más:
+      error en cada fila afectada. Un nombre vacío no cuenta como duplicado.
+    """
+    segmentado = segmentar_clientes(df)
+    if "codigo" in df.columns:
+        codigos = [_norm_codigo(valor) for valor in df["codigo"]]
+    else:
+        codigos = [""] * len(df)
+    if "nombre_comercial" in df.columns:
+        nombres = [_norm_nombre(valor) for valor in df["nombre_comercial"]]
+    else:
+        nombres = [""] * len(df)
+
+    cuenta_codigos = {}
+    for codigo in codigos:
+        if codigo:
+            cuenta_codigos[codigo] = cuenta_codigos.get(codigo, 0) + 1
+    cuenta_nombres = {}
+    for nombre in nombres:
+        if nombre:
+            cuenta_nombres[nombre] = cuenta_nombres.get(nombre, 0) + 1
+
+    incompletos = []
+    dup_codigo = []
+    dup_nombre = []
+    mensajes = []
+    for i, (_, row) in enumerate(segmentado.iterrows()):
+        es_incompleto = bool(row["dato_incompleto"])
+        es_codigo = bool(codigos[i] and cuenta_codigos[codigos[i]] > 1)
+        es_nombre = bool(nombres[i] and cuenta_nombres[nombres[i]] > 1)
+        textos = []
+        if es_incompleto:
+            textos.append(MENSAJE_INCOMPLETO)
+        if es_codigo:
+            textos.append(MENSAJE_CODIGO_DUP)
+        if es_nombre:
+            textos.append(MENSAJE_NOMBRE_DUP)
+        incompletos.append(es_incompleto)
+        dup_codigo.append(es_codigo)
+        dup_nombre.append(es_nombre)
+        mensajes.append(" | ".join(textos))
+
+    return pd.DataFrame(
+        {
+            "dato_incompleto": incompletos,
+            "codigo_duplicado": dup_codigo,
+            "nombre_duplicado": dup_nombre,
+            "tiene_aviso": incompletos,
+            "tiene_error": [c or n for c, n in zip(dup_codigo, dup_nombre)],
+            "mensajes": mensajes,
+        },
+        index=df.index,
+    )
+
+
+def cupo_diario(dia, max_visits_day):
+    """Los viernes (`weekday() == 4`) trabajan a la mitad, redondeando hacia abajo."""
+    if dia.weekday() == 4:
+        return max_visits_day // 2
+    return max_visits_day
+
+
+def _fecha_inicio(start_date):
+    if start_date is None:
+        return date.today()
+    if isinstance(start_date, datetime):
+        return start_date.date()
+    return start_date
+
+
+def dias_del_horizonte(horizon_weeks, start_date, working_days):
+    """Días laborables del horizonte, en orden, con la misma regla que el plan."""
+    if not working_days:
+        return []
+    indices = [DIAS_SEMANA.index(dia) for dia in working_days]
+    objetivo = horizon_weeks * len(working_days)
+    dias = []
+    actual = datetime.combine(_fecha_inicio(start_date), datetime.min.time())
+    while len(dias) < objetivo:
+        if actual.weekday() in indices:
+            dias.append(actual)
+        actual += timedelta(days=1)
+        if len(dias) > 250:
             break
+    return dias
 
-    daily_load = {d: [] for d in plan_days}
-    daily_count = {d: 0 for d in plan_days}
-    daily_clients = {d: set() for d in plan_days}
+
+def huecos_disponibles(horizon_weeks, max_visits_day, start_date, working_days):
+    """Suma de cupos del horizonte, con el viernes a la mitad."""
+    return sum(cupo_diario(dia, max_visits_day) for dia in dias_del_horizonte(horizon_weeks, start_date, working_days))
+
+
+def _agenda_vacia():
+    return pd.DataFrame(columns=COLUMNAS_AGENDA)
+
+
+def _tipo_visible(client):
+    tipo = client["tipo"] if "tipo" in client.index else ""
+    if not _vacio(tipo):
+        texto = str(tipo).strip()
+        if texto and texto.lower() != "nan":
+            return texto
+    actual = client.get("actual", "") or ""
+    potencial = client.get("potencial", "") or ""
+    if actual and potencial:
+        return f"{actual}{potencial}'"
+    return actual
+
+
+def _repartir(visitables, dias, max_visits_day, prefer_routes):
+    carga = {dia: [] for dia in dias}
+    cuenta = {dia: 0 for dia in dias}
+    vistos = {dia: set() for dia in dias}
 
     for _, client in visitables.iterrows():
-        visitas_restantes = int(client["visitas_necesarias"])
+        restantes = int(client["visitas_a_realizar"])
+        if restantes <= 0:
+            continue
         ruta = str(client.get("ruta", ""))
         client_id = client["_id_interno"]
-
-        assigned_days = []
-        for i in range(visitas_restantes):
-            candidates = [
-                d
-                for d in plan_days
-                if daily_count[d] < max_visits_day and client_id not in daily_clients[d]
+        freq = client["freq_semanas"]
+        try:
+            freq_num = float(freq)
+        except (TypeError, ValueError):
+            freq_num = 1
+        if math.isnan(freq_num):
+            freq_num = 1
+        asignados = []
+        for _ in range(restantes):
+            candidatos = [
+                dia
+                for dia in dias
+                if cuenta[dia] < cupo_diario(dia, max_visits_day) and client_id not in vistos[dia]
             ]
-            if not candidates:
+            if not candidatos:
                 break
-
             if prefer_routes and ruta and ruta != "nan":
-                preferred = [
-                    d
-                    for d in candidates
-                    if any(str(c.get("ruta", "")) == ruta for c in daily_load[d])
+                preferidos = [
+                    dia
+                    for dia in candidatos
+                    if any(str(visita.get("ruta", "")) == ruta for visita in carga[dia])
                 ]
-                if preferred:
-                    candidates = preferred
-
-            if assigned_days:
-                last_assigned = max(assigned_days)
-                min_gap = max(1, int(client["freq_semanas"] * 5 * 0.7))
-                spaced = [d for d in candidates if (d - last_assigned).days >= min_gap]
-                if spaced:
-                    candidates = spaced
-
-            best_day = min(candidates, key=lambda d: daily_count[d])
-
-            daily_load[best_day].append(
+                if preferidos:
+                    candidatos = preferidos
+            if asignados:
+                ultimo = max(asignados)
+                hueco = max(1, int(freq_num * 5 * 0.7))
+                espaciados = [dia for dia in candidatos if (dia - ultimo).days >= hueco]
+                if espaciados:
+                    candidatos = espaciados
+            mejor = min(candidatos, key=lambda dia: cuenta[dia])
+            carga[mejor].append(
                 {
                     "codigo": client.get("codigo", ""),
                     "nombre": client["nombre_comercial"],
                     "localidad": client.get("localidad", ""),
                     "ruta": ruta,
-                    "tipo": client["tipo"],
+                    "tipo": _tipo_visible(client),
                     "observaciones": client.get("observaciones", ""),
+                    "_id_interno": client_id,
                 }
             )
-            daily_count[best_day] += 1
-            daily_clients[best_day].add(client_id)
-            assigned_days.append(best_day)
+            cuenta[mejor] += 1
+            vistos[mejor].add(client_id)
+            asignados.append(mejor)
+    return carga
 
-    agenda = []
-    for day in sorted(daily_load.keys()):
-        for v in daily_load[day]:
-            agenda.append(
+
+def _filas_agenda(carga):
+    filas = []
+    for dia in sorted(carga):
+        for visita in carga[dia]:
+            filas.append(
                 {
-                    "Fecha": day.strftime("%Y-%m-%d"),
-                    "Día": day.strftime("%A"),
-                    "Código": v["codigo"],
-                    "Cliente": v["nombre"],
-                    "Localidad": v["localidad"],
-                    "Ruta": v["ruta"],
-                    "Tipo": v["tipo"],
-                    "Observaciones": v["observaciones"],
+                    "Fecha": dia.strftime("%Y-%m-%d"),
+                    "Día": dia.strftime("%A"),
+                    "Código": visita["codigo"],
+                    "Cliente": visita["nombre"],
+                    "Localidad": visita["localidad"],
+                    "Ruta": visita["ruta"],
+                    "Tipo": visita["tipo"],
+                    "Observaciones": visita["observaciones"],
+                    "_id_interno": visita["_id_interno"],
                 }
             )
+    if not filas:
+        return _agenda_vacia()
+    return pd.DataFrame(filas, columns=COLUMNAS_AGENDA)
 
-    return pd.DataFrame(agenda)
+
+def _vacio_freq(freq):
+    try:
+        if freq is None or pd.isna(freq):
+            return True
+    except TypeError:
+        return True
+    try:
+        return float(freq) <= 0
+    except (TypeError, ValueError):
+        return True
+
+
+def generar_plan(
+    df,
+    freq_map=None,
+    horizon_weeks=12,
+    max_visits_day=8,
+    prefer_routes=True,
+    start_date=None,
+    working_days=None,
+    *,
+    matriz_frecuencias=None,
+    estrategia="crecer",
+    prioridades=None,
+    modelo=None,
+):
+    """Devuelve la agenda, o None si no hay clientes visitables con segmento válido.
+
+    La firma posicional es la de `app.py`. Con `freq_map` y tipos A/B/C/P se
+    conserva ese reparto (el viernes, a mitad de cupo). `modelo="matriz"`,
+    una matriz propia o códigos con prima usan la segmentación en dos ejes.
+    """
+    if working_days is None:
+        working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
+
+    preparados = asignar_id_interno(
+        preparar_clientes(
+            df,
+            horizon_weeks,
+            freq_map,
+            matriz_frecuencias=matriz_frecuencias,
+            estrategia=estrategia,
+            prioridades=prioridades,
+            modelo=modelo,
+        )
+    )
+    if "visitable" in preparados.columns:
+        elegibles = preparados["visitable"] == True  # noqa: E712 - mismo criterio que el plan original
+    else:
+        elegibles = pd.Series(True, index=preparados.index)
+    # Frecuencia ausente: no es un segmento planificable. Un 0 manual sigue siendo válido.
+    con_frecuencia = ~preparados["freq_semanas"].map(_vacio_freq)
+    reconocidos = preparados[elegibles & con_frecuencia]
+    if reconocidos.empty:
+        return None
+
+    visitables = reconocidos[reconocidos["visitas_a_realizar"] > 0].copy()
+    if visitables.empty:
+        return _agenda_vacia()
+
+    if "ruta" not in visitables.columns:
+        visitables["ruta"] = ""
+    if "nombre_comercial" not in visitables.columns:
+        visitables["nombre_comercial"] = ""
+    visitables = visitables.sort_values(
+        ["prioridad", "ruta", "nombre_comercial"],
+        kind="mergesort",
+    )
+    dias = dias_del_horizonte(horizon_weeks, start_date, working_days)
+    return _filas_agenda(_repartir(visitables, dias, max_visits_day, prefer_routes))
+
+
+def _comercial_de(row):
+    if "comercial" not in row.index:
+        return "Sin comercial"
+    valor = row["comercial"]
+    if _vacio(valor):
+        return "Sin comercial"
+    texto = str(valor).strip()
+    return texto or "Sin comercial"
+
+
+def _estado_carga(saldo):
+    if saldo > 0:
+        return "Tiempo ocioso"
+    if saldo < 0:
+        return "Sobreesfuerzo"
+    return "Ajustado"
+
+
+def _bloque_cuadre(clientes, conteo, huecos):
+    """Cobertura y capacidad de un grupo de clientes que comparten agenda."""
+    faltantes = []
+    objetivo_visitas = 0
+    planificadas = 0
+    cubiertos = 0
+    objetivo_clientes = 0
+    for _, cliente in clientes.iterrows():
+        meta = int(cliente["visitas_a_realizar"])
+        hechas = int(conteo.get(cliente["_id_interno"], 0))
+        planificadas += hechas
+        if meta <= 0:
+            continue
+        objetivo_clientes += 1
+        objetivo_visitas += meta
+        if hechas >= meta:
+            cubiertos += 1
+        if hechas < meta:
+            codigo = cliente["codigo"] if "codigo" in cliente.index else ""
+            faltantes.append(
+                {
+                    "comercial": cliente["_comercial"],
+                    "id_interno": cliente["_id_interno"],
+                    "codigo": "" if _vacio(codigo) else str(codigo),
+                    "nombre": cliente.get("nombre_comercial", ""),
+                    "visitas_objetivo": meta,
+                    "visitas_planificadas": hechas,
+                    "visitas_faltantes": meta - hechas,
+                }
+            )
+    faltantes.sort(key=lambda item: (str(item["nombre"]), str(item["id_interno"])))
+    if huecos > 0:
+        porcentaje = 100.0 * objetivo_visitas / huecos
+    elif objetivo_visitas == 0:
+        porcentaje = 0.0
+    else:
+        porcentaje = float("inf")
+    saldo = huecos - objetivo_visitas
+    cuadra = not faltantes and planificadas == objetivo_visitas
+    return {
+        "cobertura": {
+            "clientes_objetivo": objetivo_clientes,
+            "clientes_cubiertos": cubiertos,
+            "visitas_objetivo": objetivo_visitas,
+            "visitas_planificadas": planificadas,
+            "cuadra": cuadra,
+            "faltantes": faltantes,
+        },
+        "capacidad": {
+            "huecos_disponibles": huecos,
+            "visitas_demandadas": objetivo_visitas,
+            "visitas_asignadas": planificadas,
+            "saldo": saldo,
+            "porcentaje_carga": porcentaje,
+            "estado": _estado_carga(saldo),
+        },
+    }
+
+
+def _conteo_agenda(agenda, enriquecido):
+    if agenda is None or not isinstance(agenda, pd.DataFrame) or agenda.empty:
+        return {}
+    if "_id_interno" in agenda.columns:
+        return {clave: int(valor) for clave, valor in agenda.groupby("_id_interno").size().items()}
+    if "Cliente" not in agenda.columns or "nombre_comercial" not in enriquecido.columns:
+        return {}
+    nombres = enriquecido["nombre_comercial"].map(lambda valor: "" if _vacio(valor) else str(valor))
+    if not nombres.is_unique:
+        return {}
+    por_nombre = dict(zip(nombres, enriquecido["_id_interno"]))
+    conteo = {}
+    for nombre, visitas in agenda.groupby("Cliente").size().items():
+        id_interno = por_nombre.get(nombre)
+        if id_interno is not None:
+            conteo[id_interno] = int(visitas)
+    return conteo
+
+
+def cuadrar_cobertura(
+    df,
+    agenda,
+    horizon_weeks,
+    max_visits_day,
+    start_date,
+    working_days,
+    freq_map=None,
+    *,
+    matriz_frecuencias=None,
+    estrategia="crecer",
+    prioridades=None,
+    modelo=None,
+):
+    """Cobertura y capacidad por comercial, más el resumen global.
+
+    Cada comercial tiene su propia agenda: los huecos del horizonte (viernes
+    a la mitad) se le cuentan enteros, y el resumen suma esas agendas. `cuadra`
+    es verdadero solo si cada cliente objetivo tiene todas sus visitas y no
+    sobra ninguna. Si no cuadra, `faltantes` detalla el cliente y las visitas
+    que le faltan. El estado de carga compara huecos con visitas demandadas:
+    «Tiempo ocioso», «Ajustado» o «Sobreesfuerzo».
+    """
+    if working_days is None:
+        working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
+    enriquecido = asignar_id_interno(
+        preparar_clientes(
+            df,
+            horizon_weeks,
+            freq_map,
+            matriz_frecuencias=matriz_frecuencias,
+            estrategia=estrategia,
+            prioridades=prioridades,
+            modelo=modelo,
+        )
+    )
+    enriquecido["_comercial"] = [_comercial_de(row) for _, row in enriquecido.iterrows()]
+    if "visitable" in enriquecido.columns:
+        enriquecido = enriquecido[enriquecido["visitable"] == True].copy()  # noqa: E712
+    huecos = huecos_disponibles(horizon_weeks, max_visits_day, start_date, working_days)
+    conteo = _conteo_agenda(agenda, enriquecido)
+
+    nombres = sorted(enriquecido["_comercial"].unique()) if not enriquecido.empty else []
+    por_comercial = {}
+    for nombre in nombres:
+        grupo = enriquecido[enriquecido["_comercial"] == nombre]
+        por_comercial[nombre] = _bloque_cuadre(grupo, conteo, huecos)
+
+    if not por_comercial:
+        resumen = _bloque_cuadre(enriquecido.iloc[0:0], {}, 0)
+    else:
+        resumen = _bloque_cuadre(enriquecido, conteo, huecos * len(por_comercial))
+        # El resumen junta los faltantes de todos; _bloque_cuadre ya los trae
+        # porque `enriquecido` incluye a todos los comerciales.
+    return {"por_comercial": por_comercial, "resumen": resumen}
