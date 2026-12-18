@@ -13,8 +13,8 @@ Segmentación en dos ejes:
 `generar_plan` sigue aceptando la llamada de `app.py` (`freq_map` por
 A/B/C/P). Con esa llamada se mantienen las frecuencias, la prioridad y
 el redondeo hacia arriba anteriores, también cuando la frecuencia supera
-el horizonte. El cupo del viernes a la mitad se aplica siempre, porque el
-reparto es el mismo. El modelo de matriz se activa con columnas
+el horizonte. El cupo del viernes, si no se indica otro, sigue a la mitad.
+El modelo de matriz se activa con columnas
 `actual`/`potencial`, con códigos con prima (`CA'`, `AC'`…) o pidiendo
 `modelo="matriz"`.
 
@@ -337,15 +337,39 @@ def _visita_manual(row):
     return None
 
 
-def _visitas_recomendadas(horizon_weeks, freq):
-    if freq is None or (isinstance(freq, float) and math.isnan(freq)):
+def _medio_arriba(ratio):
+    """Entero más próximo. El .5 sube (1,5 → 2), no usa el redondeo del banco."""
+    entero = math.floor(ratio)
+    fraccion = ratio - entero
+    if fraccion > 0.5 or math.isclose(fraccion, 0.5, rel_tol=0.0, abs_tol=1e-9):
+        return entero + 1
+    return entero
+
+
+def _visitas_recomendadas(horizon_weeks, freq, redondeo="arriba"):
+    """Visitas de la recomendación, sin aplicar todavía el turno.
+
+    `arriba` es el redondeo hacia arriba de siempre. `cercano` es el entero
+    más próximo y, si el cociente es positivo, deja al menos 1: quien entra
+    en el plan no se queda en 0 por el redondeo. Quien no entra lo pone a 0
+    el turno, después de esta cuenta.
+    """
+    if not _frecuencia_valida(freq):
         return 0
     try:
-        if pd.isna(freq) or float(freq) <= 0:
-            return 0
-    except TypeError:
+        horizonte = float(horizon_weeks)
+    except (TypeError, ValueError):
         return 0
-    return int(math.ceil(float(horizon_weeks) / float(freq)))
+    ratio = horizonte / float(freq)
+    if ratio <= 0:
+        return 0
+    if redondeo == "arriba":
+        return int(math.ceil(ratio))
+    if redondeo == "cercano":
+        return max(1, _medio_arriba(ratio))
+    raise ValueError(
+        f"Redondeo desconocido: {redondeo!r}. Usa 'arriba' o 'cercano'."
+    )
 
 
 def _frecuencia_valida(freq):
@@ -435,13 +459,15 @@ def le_toca_turno(identificador, frecuencia, horizonte, start_date=None):
     return entra_en_ciclo(fase, semana_de_inicio(start_date), ciclo, horizonte_n)
 
 
-def _recomendacion_y_turno(horizon_weeks, freq, identificador, start_date, aplicar_turnos):
+def _recomendacion_y_turno(
+    horizon_weeks, freq, identificador, start_date, aplicar_turnos, redondeo="arriba"
+):
     """Visitas recomendadas y texto de turno.
 
     El modo legado no reparte por turnos. En la matriz, quien no entra
     queda a 0 y con el texto «Siguiente».
     """
-    recomendada = _visitas_recomendadas(horizon_weeks, freq)
+    recomendada = _visitas_recomendadas(horizon_weeks, freq, redondeo)
     if not aplicar_turnos or not _supera_horizonte(freq, horizon_weeks):
         return recomendada, ""
     if le_toca_turno(identificador, freq, horizon_weeks, start_date):
@@ -459,6 +485,7 @@ def preparar_clientes(
     prioridades=None,
     modelo=None,
     start_date=None,
+    redondeo="arriba",
 ):
     """Copia segmentada con frecuencia, visitas recomendadas y visitas a realizar.
 
@@ -503,6 +530,7 @@ def preparar_clientes(
             clave_de_turno(codigo, nombre, indice),
             start_date,
             aplicar_turnos=not legado,
+            redondeo=redondeo,
         )
         manual = _visita_manual(row)
         frecuencias.append(freq)
@@ -592,10 +620,30 @@ def validar_filas(df):
     )
 
 
-def cupo_diario(dia, max_visits_day):
-    """Los viernes (`weekday() == 4`) trabajan a la mitad, redondeando hacia abajo."""
+def resolver_cupo_viernes(max_visits_day, cupo_viernes=None):
+    """Cupo del viernes. None es la mitad del máximo, hacia abajo.
+
+    Un valor fuera de 0..máximo se recorta a ese intervalo.
+    """
+    maximo = int(max_visits_day)
+    if cupo_viernes is None:
+        return maximo // 2
+    cupo = int(cupo_viernes)
+    if cupo < 0:
+        return 0
+    if cupo > maximo:
+        return maximo
+    return cupo
+
+
+def cupo_diario(dia, max_visits_day, cupo_viernes=None):
+    """Los viernes (`weekday() == 4`) usan `cupo_viernes`.
+
+    Si no se pasa, el viernes sigue a la mitad del máximo, hacia abajo.
+    El resto de días usa el máximo entero.
+    """
     if dia.weekday() == 4:
-        return max_visits_day // 2
+        return resolver_cupo_viernes(max_visits_day, cupo_viernes)
     return max_visits_day
 
 
@@ -624,9 +672,14 @@ def dias_del_horizonte(horizon_weeks, start_date, working_days):
     return dias
 
 
-def huecos_disponibles(horizon_weeks, max_visits_day, start_date, working_days):
-    """Suma de cupos del horizonte, con el viernes a la mitad."""
-    return sum(cupo_diario(dia, max_visits_day) for dia in dias_del_horizonte(horizon_weeks, start_date, working_days))
+def huecos_disponibles(
+    horizon_weeks, max_visits_day, start_date, working_days, cupo_viernes=None
+):
+    """Suma de cupos del horizonte. El viernes usa `cupo_viernes` (o la mitad)."""
+    return sum(
+        cupo_diario(dia, max_visits_day, cupo_viernes)
+        for dia in dias_del_horizonte(horizon_weeks, start_date, working_days)
+    )
 
 
 def _agenda_vacia():
@@ -646,7 +699,7 @@ def _tipo_visible(client):
     return actual
 
 
-def _repartir(visitables, dias, max_visits_day, prefer_routes):
+def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None):
     carga = {dia: [] for dia in dias}
     cuenta = {dia: 0 for dia in dias}
     vistos = {dia: set() for dia in dias}
@@ -669,7 +722,7 @@ def _repartir(visitables, dias, max_visits_day, prefer_routes):
             candidatos = [
                 dia
                 for dia in dias
-                if cuenta[dia] < cupo_diario(dia, max_visits_day) and client_id not in vistos[dia]
+                if cuenta[dia] < cupo_diario(dia, max_visits_day, cupo_viernes) and client_id not in vistos[dia]
             ]
             if not candidatos:
                 break
@@ -752,12 +805,17 @@ def generar_plan(
     estrategia="crecer",
     prioridades=None,
     modelo=None,
+    cupo_viernes=None,
+    redondeo="arriba",
 ):
     """Devuelve la agenda, o None si no hay clientes visitables con segmento válido.
 
     La firma posicional es la de `app.py`. Con `freq_map` y tipos A/B/C/P se
-    conserva ese reparto (el viernes, a mitad de cupo). `modelo="matriz"`,
-    una matriz propia o códigos con prima usan la segmentación en dos ejes.
+    conserva ese reparto. El viernes, si no se pasa `cupo_viernes`, sigue a
+    la mitad del máximo. `modelo="matriz"`, una matriz propia o códigos con
+    prima usan la segmentación en dos ejes. `redondeo="arriba"` es el cálculo
+    de siempre; `"cercano"` redondea al entero más próximo, con al menos 1
+    visita si el cliente entra en el plan.
     """
     if working_days is None:
         working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
@@ -772,6 +830,7 @@ def generar_plan(
             prioridades=prioridades,
             modelo=modelo,
             start_date=start_date,
+            redondeo=redondeo,
         )
     )
     if "visitable" in preparados.columns:
@@ -797,7 +856,9 @@ def generar_plan(
         kind="mergesort",
     )
     dias = dias_del_horizonte(horizon_weeks, start_date, working_days)
-    return _filas_agenda(_repartir(visitables, dias, max_visits_day, prefer_routes))
+    return _filas_agenda(
+        _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes)
+    )
 
 
 def _comercial_de(row):
@@ -909,6 +970,8 @@ def cuadrar_cobertura(
     estrategia="crecer",
     prioridades=None,
     modelo=None,
+    cupo_viernes=None,
+    redondeo="arriba",
 ):
     """Cobertura y capacidad por comercial, más el resumen global.
 
@@ -933,12 +996,15 @@ def cuadrar_cobertura(
             prioridades=prioridades,
             modelo=modelo,
             start_date=start_date,
+            redondeo=redondeo,
         )
     )
     enriquecido["_comercial"] = [_comercial_de(row) for _, row in enriquecido.iterrows()]
     if "visitable" in enriquecido.columns:
         enriquecido = enriquecido[enriquecido["visitable"] == True].copy()  # noqa: E712
-    huecos = huecos_disponibles(horizon_weeks, max_visits_day, start_date, working_days)
+    huecos = huecos_disponibles(
+        horizon_weeks, max_visits_day, start_date, working_days, cupo_viernes
+    )
     conteo = _conteo_agenda(agenda, enriquecido)
 
     nombres = sorted(enriquecido["_comercial"].unique()) if not enriquecido.empty else []
@@ -954,3 +1020,331 @@ def cuadrar_cobertura(
         # El resumen junta los faltantes de todos; _bloque_cuadre ya los trae
         # porque `enriquecido` incluye a todos los comerciales.
     return {"por_comercial": por_comercial, "resumen": resumen}
+
+
+def _texto_ruta(valor):
+    if _vacio(valor):
+        return ""
+    texto = str(valor).strip()
+    if not texto or texto.lower() == "nan":
+        return ""
+    return texto
+
+
+def _texto_nombre(valor):
+    if _vacio(valor):
+        return ""
+    texto = str(valor).strip()
+    if texto.lower() == "nan":
+        return ""
+    return texto
+
+
+def _balance_numeros(visitas, huecos):
+    """Saldo = huecos − visitas a realizar. Negativo: por encima del cupo."""
+    saldo = int(huecos) - int(visitas)
+    return {
+        "huecos": int(huecos),
+        "visitas": int(visitas),
+        "saldo": saldo,
+        "estado": _estado_carga(saldo),
+    }
+
+
+def _registros_panel(
+    df,
+    horizon_weeks,
+    freq_map,
+    matriz_frecuencias,
+    estrategia,
+    prioridades,
+    modelo,
+    start_date,
+    redondeo,
+):
+    """Una ficha por cliente visitable. No modifica `df`."""
+    enriquecido = asignar_id_interno(
+        preparar_clientes(
+            df,
+            horizon_weeks,
+            freq_map,
+            matriz_frecuencias=matriz_frecuencias,
+            estrategia=estrategia,
+            prioridades=prioridades,
+            modelo=modelo,
+            start_date=start_date,
+            redondeo=redondeo,
+        )
+    )
+    if "visitable" in enriquecido.columns:
+        enriquecido = enriquecido[enriquecido["visitable"] == True].copy()  # noqa: E712
+    registros = []
+    for _, row in enriquecido.iterrows():
+        ref = row["_ref"] if "_ref" in row.index else ""
+        ref = "" if _vacio(ref) else str(ref).strip()
+        registros.append(
+            {
+                "_ref": ref,
+                "comercial": _comercial_de(row),
+                "nombre": _texto_nombre(row["nombre_comercial"]) if "nombre_comercial" in row.index else "",
+                "actual": "" if _vacio(row.get("actual", "")) else str(row.get("actual", "")),
+                "potencial": "" if _vacio(row.get("potencial", "")) else str(row.get("potencial", "")),
+                "ruta": _texto_ruta(row["ruta"]) if "ruta" in row.index else "",
+                "prioridad": int(row["prioridad"]),
+                "visitas": int(row["visitas_a_realizar"]),
+            }
+        )
+    return registros
+
+
+def _orden_menor_prioridad(clientes):
+    """Menor prioridad primero. A igualdad, el que el plan colocaría más tarde.
+
+    El plan ordena por prioridad, ruta y nombre de menor a mayor. Aquí se
+    invierte ese orden para tocar antes a quien entraría al final.
+    """
+    orden = sorted(
+        clientes,
+        key=lambda c: (c["ruta"], c["nombre"], c["_ref"]),
+        reverse=True,
+    )
+    return sorted(orden, key=lambda c: -int(c["prioridad"]))
+
+
+def _orden_para_mover(clientes, rutas_destino):
+    """Como la menor prioridad, y a igualdad se prefiere la ruta que el destino ya hace."""
+    orden = sorted(
+        clientes,
+        key=lambda c: (c["ruta"], c["nombre"], c["_ref"]),
+        reverse=True,
+    )
+    orden = sorted(
+        orden,
+        key=lambda c: 0 if c["ruta"] and c["ruta"] in rutas_destino else 1,
+    )
+    return sorted(orden, key=lambda c: -int(c["prioridad"]))
+
+
+def _rutas_activas(clientes):
+    return {c["ruta"] for c in clientes if c["visitas"] > 0 and c["ruta"]}
+
+
+def _clientes_a_reducir(clientes, exceso):
+    """Como mucho una visita por cliente, y nunca por debajo de 1.
+
+    Solo entran quienes tienen 2 o más visitas a realizar y una `_ref`
+    con la que se pueda escribir el maestro. Se cogen tantos como haga
+    falta para cubrir el exceso, o todos los que se puedan si no llegan.
+    """
+    if exceso <= 0:
+        return []
+    candidatos = [
+        c for c in _orden_menor_prioridad(clientes) if int(c["visitas"]) >= 2 and c["_ref"]
+    ]
+    return candidatos[: int(exceso)]
+
+
+def _clientes_a_mover(clientes, exceso, libre, rutas_destino):
+    """Prefijo de menor prioridad cuyas visitas cubren el exceso y caben en `libre`.
+
+    No se salta a un cliente: si el siguiente no cabe entero, ese destino
+    no sirve. Así no se mueve a alguien de más prioridad dejando atrás al
+    de menos. Hace falta `_ref` para poder cambiar el comercial.
+    """
+    if exceso <= 0 or libre <= 0:
+        return None
+    orden = [
+        c
+        for c in _orden_para_mover(clientes, rutas_destino)
+        if int(c["visitas"]) > 0 and c["_ref"]
+    ]
+    elegidos = []
+    suma = 0
+    for cliente in orden:
+        visitas = int(cliente["visitas"])
+        if suma + visitas > int(libre):
+            break
+        elegidos.append(cliente)
+        suma += visitas
+        if suma >= int(exceso):
+            return elegidos
+    return None
+
+
+def _cambio_base(cliente, visitas_propuestas, comercial_propuesto):
+    return {
+        "_ref": cliente["_ref"],
+        "nombre": cliente["nombre"],
+        "actual": cliente["actual"],
+        "potencial": cliente["potencial"],
+        "ruta": cliente["ruta"],
+        "visitas": int(cliente["visitas"]),
+        "visitas_propuestas": int(visitas_propuestas),
+        "comercial_propuesto": comercial_propuesto,
+    }
+
+
+def _id_propuesta(tipo, comercial, destino, cambios):
+    partes = [tipo, comercial, destino or ""]
+    for cambio in cambios:
+        partes.append(
+            f"{cambio['_ref']}:{cambio['visitas_propuestas']}:{cambio['comercial_propuesto']}"
+        )
+    return "|".join(partes)
+
+
+def _propuesta_reducir(comercial, info, clientes):
+    exceso = -int(info["saldo"])
+    elegidos = _clientes_a_reducir(clientes, exceso)
+    if not elegidos:
+        return None
+    cambios = [
+        _cambio_base(cliente, int(cliente["visitas"]) - 1, comercial) for cliente in elegidos
+    ]
+    quitadas = len(cambios)
+    return {
+        "id": _id_propuesta("reducir", comercial, "", cambios),
+        "tipo": "reducir",
+        "comercial": comercial,
+        "destino": "",
+        "exceso": exceso,
+        "clientes_afectados": quitadas,
+        "visitas_afectadas": quitadas,
+        "saldo_antes": int(info["saldo"]),
+        "saldo_despues": int(info["saldo"]) + quitadas,
+        "destino_saldo_antes": None,
+        "destino_saldo_despues": None,
+        "cubre_exceso": quitadas >= exceso,
+        "cambios": cambios,
+    }
+
+
+def _propuesta_mover(comercial, info, clientes, por_comercial, rutas):
+    exceso = -int(info["saldo"])
+    opciones = []
+    for destino, dest_info in por_comercial.items():
+        if destino == comercial or int(dest_info["saldo"]) <= 0:
+            continue
+        elegidos = _clientes_a_mover(
+            clientes, exceso, int(dest_info["saldo"]), rutas.get(destino, set())
+        )
+        if not elegidos:
+            continue
+        visitas = sum(int(c["visitas"]) for c in elegidos)
+        coincidencias = sum(
+            1 for c in elegidos if c["ruta"] and c["ruta"] in rutas.get(destino, set())
+        )
+        opciones.append(
+            (
+                len(elegidos),
+                -coincidencias,
+                -(int(dest_info["saldo"]) - visitas),
+                destino,
+                elegidos,
+                visitas,
+            )
+        )
+    if not opciones:
+        return None
+    opciones.sort(key=lambda item: item[:4])
+    _n, _coincidencias, _hueco, destino, elegidos, visitas = opciones[0]
+    dest_info = por_comercial[destino]
+    cambios = [
+        _cambio_base(cliente, int(cliente["visitas"]), destino) for cliente in elegidos
+    ]
+    return {
+        "id": _id_propuesta("mover", comercial, destino, cambios),
+        "tipo": "mover",
+        "comercial": comercial,
+        "destino": destino,
+        "exceso": exceso,
+        "clientes_afectados": len(cambios),
+        "visitas_afectadas": int(visitas),
+        "saldo_antes": int(info["saldo"]),
+        "saldo_despues": int(info["saldo"]) + int(visitas),
+        "destino_saldo_antes": int(dest_info["saldo"]),
+        "destino_saldo_despues": int(dest_info["saldo"]) - int(visitas),
+        "cubre_exceso": int(visitas) >= exceso,
+        "cambios": cambios,
+    }
+
+
+def panel_de_cuadre(
+    df,
+    horizon_weeks,
+    max_visits_day,
+    start_date,
+    working_days,
+    freq_map=None,
+    *,
+    matriz_frecuencias=None,
+    estrategia="crecer",
+    prioridades=None,
+    modelo=None,
+    cupo_viernes=None,
+    redondeo="arriba",
+):
+    """Saldo en vivo por comercial y propuestas que todavía no se han aplicado.
+
+    El saldo es el de la capacidad del cuadre: huecos del horizonte menos
+    visitas a realizar. No mira si el reparto del día ha podido colocarlas.
+    Positivo: huecos libres. Negativo: visitas por encima del cupo.
+
+    Las propuestas no modifican `df`. Reducir baja 1 visita, fijando la
+    cifra manual, en los clientes de menor prioridad que aún tengan al
+    menos 2. Mover pasa clientes enteros a un comercial con huecos libres,
+    los menos posibles, y solo si ese destino puede absorber todas las
+    visitas movidas.
+    """
+    if working_days is None:
+        working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
+    registros = _registros_panel(
+        df,
+        horizon_weeks,
+        freq_map,
+        matriz_frecuencias,
+        estrategia,
+        prioridades,
+        modelo,
+        start_date,
+        redondeo,
+    )
+    huecos = huecos_disponibles(
+        horizon_weeks, max_visits_day, start_date, working_days, cupo_viernes
+    )
+    grupos = {}
+    for registro in registros:
+        grupos.setdefault(registro["comercial"], []).append(registro)
+
+    por_comercial = {}
+    for nombre in sorted(grupos):
+        visitas = sum(int(c["visitas"]) for c in grupos[nombre] if int(c["visitas"]) > 0)
+        por_comercial[nombre] = _balance_numeros(visitas, huecos)
+
+    if not por_comercial:
+        resumen = _balance_numeros(0, 0)
+    else:
+        resumen = _balance_numeros(
+            sum(info["visitas"] for info in por_comercial.values()),
+            huecos * len(por_comercial),
+        )
+
+    rutas = {nombre: _rutas_activas(grupo) for nombre, grupo in grupos.items()}
+    propuestas = []
+    for nombre in sorted(por_comercial):
+        info = por_comercial[nombre]
+        if info["saldo"] >= 0:
+            continue
+        reducir = _propuesta_reducir(nombre, info, grupos[nombre])
+        if reducir is not None:
+            propuestas.append(reducir)
+        mover = _propuesta_mover(nombre, info, grupos[nombre], por_comercial, rutas)
+        if mover is not None:
+            propuestas.append(mover)
+
+    return {
+        "por_comercial": por_comercial,
+        "resumen": resumen,
+        "propuestas": propuestas,
+        "huecos_por_comercial": int(huecos) if por_comercial else 0,
+    }

@@ -10,16 +10,21 @@ from interfaz import (
     COLUMNAS_SOLO_LECTURA,
     DIAS_LABORABLES,
     ETIQUETAS_ESTRATEGIA,
+    ETIQUETAS_REDONDEO,
     MATRIZ_FRECUENCIAS,
     aplicar_edicion,
+    aplicar_propuesta,
     asegurar_refs,
+    calcular_panel,
     cargar_maestro_inicial,
     columnas_orden_dia,
     configuracion_columnas,
+    cupo_viernes_efectivo,
     exportar_maestro_csv,
     exportar_maestro_excel,
     exportar_plan_excel,
     filas_mapa,
+    frase_saldo,
     leer_tabla,
     maestro_vacio,
     maestros_iguales,
@@ -29,6 +34,8 @@ from interfaz import (
     planificar,
     ruta_csv_defecto,
     tabla_a_matriz,
+    tabla_balance,
+    tabla_preview,
     texto_cupo_viernes,
     vista_editor,
 )
@@ -217,6 +224,136 @@ def _mostrar_plan(resultado, comercial, fecha):
     )
 
 
+def _clave_ui(texto):
+    limpio = "".join(caracter.lower() if caracter.isalnum() else "-" for caracter in str(texto))
+    partes = [parte for parte in limpio.split("-") if parte]
+    return "-".join(partes) or "x"
+
+
+def _mostrar_panel_cuadre(horizonte, max_visitas, cupo_viernes, fecha_inicio, dias, estrategia, redondeo):
+    panel = calcular_panel(
+        st.session_state.clientes,
+        horizonte=horizonte,
+        max_visitas=max_visitas,
+        fecha_inicio=fecha_inicio,
+        dias=dias,
+        matriz=st.session_state.matriz_frecuencias,
+        estrategia=estrategia,
+        cupo_viernes=int(cupo_viernes),
+        redondeo=redondeo,
+    )
+    st.subheader("Panel de cuadre")
+    st.caption(
+        "Saldo en vivo: huecos del horizonte menos visitas a realizar. "
+        "Si el número es negativo hay visitas por encima del cupo y el delta sale en rojo. "
+        "Se recalcula al cambiar un parámetro o la tabla. "
+        "Usa todo el maestro, también si arriba solo se ve un comercial."
+    )
+    bloques = list(panel["por_comercial"].items())
+    bloques.append(("Total", panel["resumen"]))
+    if panel["por_comercial"]:
+        columnas = st.columns(min(len(bloques), 4))
+        for indice, (nombre, info) in enumerate(bloques):
+            saldo = int(info["saldo"])
+            with columnas[indice % len(columnas)]:
+                st.metric(nombre, frase_saldo(saldo), delta=saldo)
+                if saldo < 0:
+                    st.markdown(":red[Por encima del cupo]")
+    else:
+        st.info("No hay comerciales en el maestro.")
+    st.dataframe(tabla_balance(panel), hide_index=True, width="stretch")
+
+    aviso = st.session_state.pop("aviso_propuesta", "")
+    if aviso:
+        st.success(aviso)
+
+    st.subheader("Propuestas")
+    st.caption(
+        "Nada cambia el maestro hasta que pulses Aceptar. "
+        "Descartar solo oculta esa propuesta. "
+        "Al aceptar, el saldo de arriba pasa a ser el resultante."
+    )
+    descartadas = set(st.session_state.get("propuestas_descartadas", []))
+    visibles = [propuesta for propuesta in panel["propuestas"] if propuesta["id"] not in descartadas]
+    hay_exceso = any(int(info["saldo"]) < 0 for info in panel["por_comercial"].values())
+    if not visibles:
+        if hay_exceso:
+            st.info(
+                "Hay comerciales por encima del cupo, pero no cabe una propuesta: "
+                "o no se puede quitar una visita sin bajar de 1, "
+                "o ningún otro comercial tiene huecos para absorber el traslado entero."
+            )
+        else:
+            st.caption("Nadie está por encima del cupo. No hay propuestas.")
+        return
+
+    for propuesta in visibles:
+        _pintar_propuesta(propuesta)
+
+
+def _pintar_propuesta(propuesta):
+    tipo = propuesta["tipo"]
+    comercial = propuesta["comercial"]
+    destino = propuesta.get("destino") or ""
+    clave = f"{tipo}-{_clave_ui(comercial)}-{_clave_ui(destino or 'origen')}"
+    if tipo == "reducir":
+        st.markdown(f"**Quitar 1 visita a clientes de {comercial}**")
+        texto = (
+            f"Se baja 1 visita a {propuesta['clientes_afectados']} clientes de menor prioridad "
+            f"({propuesta['visitas_afectadas']} visitas). "
+            f"El exceso es {propuesta['exceso']}. No se baja de 1 visita."
+        )
+        if not propuesta["cubre_exceso"]:
+            texto += " Con esto no se cubre todo el exceso. Se puede aceptar y volver a proponer."
+    else:
+        st.markdown(f"**Mover clientes de {comercial} a {destino}**")
+        texto = (
+            f"Se mueven {propuesta['clientes_afectados']} clientes "
+            f"({propuesta['visitas_afectadas']} visitas), los menos posibles entre los de menor prioridad. "
+            "El destino tiene huecos suficientes."
+        )
+    texto += (
+        f" Saldo de {comercial}: ahora {frase_saldo(propuesta['saldo_antes'])}; "
+        f"tras aceptar, {frase_saldo(propuesta['saldo_despues'])}."
+    )
+    if tipo == "mover":
+        texto += (
+            f" {destino}: ahora {frase_saldo(propuesta['destino_saldo_antes'])}; "
+            f"tras aceptar, {frase_saldo(propuesta['destino_saldo_despues'])}."
+        )
+    st.write(texto)
+    st.dataframe(
+        tabla_preview(propuesta),
+        hide_index=True,
+        width="stretch",
+        key=f"preview-{clave}",
+    )
+    col_aceptar, col_descartar = st.columns(2)
+    if col_aceptar.button("Aceptar", key=f"aceptar-{clave}", type="primary"):
+        st.session_state.clientes = aplicar_propuesta(st.session_state.clientes, propuesta)
+        st.session_state.plan_generated = False
+        st.session_state._reset_editor = True
+        if tipo == "reducir":
+            st.session_state.aviso_propuesta = (
+                f"Propuesta aceptada. {comercial} pasa de {frase_saldo(propuesta['saldo_antes'])} "
+                f"a {frase_saldo(propuesta['saldo_despues'])}."
+            )
+        else:
+            st.session_state.aviso_propuesta = (
+                f"Propuesta aceptada. {comercial} pasa de {frase_saldo(propuesta['saldo_antes'])} "
+                f"a {frase_saldo(propuesta['saldo_despues'])}. "
+                f"{destino} pasa de {frase_saldo(propuesta['destino_saldo_antes'])} "
+                f"a {frase_saldo(propuesta['destino_saldo_despues'])}."
+            )
+        st.rerun()
+    if col_descartar.button("Descartar", key=f"descartar-{clave}"):
+        lista = list(st.session_state.get("propuestas_descartadas", []))
+        if propuesta["id"] not in lista:
+            lista.append(propuesta["id"])
+        st.session_state.propuestas_descartadas = lista[-200:]
+        st.rerun()
+
+
 # --- Main app ---
 st.title("📅 Planificador de Visitas - MVP")
 st.markdown(
@@ -257,6 +394,18 @@ etiqueta_estrategia = st.sidebar.selectbox(
 )
 estrategia = ETIQUETAS_ESTRATEGIA[etiqueta_estrategia]
 
+etiqueta_redondeo = st.sidebar.selectbox(
+    "Redondeo de visitas recomendadas",
+    list(ETIQUETAS_REDONDEO),
+    key="redondeo_sel",
+    help=(
+        "Hacia arriba es el cálculo actual. "
+        "Al más cercano usa el entero más próximo: el ,5 sube. "
+        "Si el cliente entra en este plan, no baja de 1 visita."
+    ),
+)
+redondeo = ETIQUETAS_REDONDEO[etiqueta_redondeo]
+
 with st.sidebar.expander("Matriz orientativa (actual × potencial, en semanas)"):
     st.caption("Semanas entre visitas. Se puede ajustar aquí, sin tocar el código.")
     tabla_matriz = matriz_a_tabla(st.session_state.matriz_frecuencias)
@@ -290,9 +439,29 @@ max_visitas = st.sidebar.slider(
     value=8,
     key="max_visitas",
 )
+calculado_viernes = cupo_viernes_efectivo(
+    max_visitas,
+    st.session_state.get("cupo_viernes"),
+    st.session_state.get("_max_para_viernes"),
+)
+if st.session_state.get("cupo_viernes") != int(calculado_viernes):
+    st.session_state["cupo_viernes"] = int(calculado_viernes)
+st.session_state["_max_para_viernes"] = int(max_visitas)
+cupo_viernes = st.sidebar.number_input(
+    "Visitas del viernes",
+    min_value=0,
+    max_value=int(max_visitas),
+    step=1,
+    key="cupo_viernes",
+    help=(
+        "Entre 0 y el máximo del día. "
+        "Si lo dejas en la mitad del máximo, al cambiar el máximo se vuelve a calcular. "
+        "Si lo fijas en otro número, se conserva y se recorta si el máximo baja."
+    ),
+)
 st.sidebar.caption(
-    texto_cupo_viernes(max_visitas)
-    + ". El cupo del viernes es la mitad del máximo, redondeando hacia abajo."
+    texto_cupo_viernes(max_visitas, int(cupo_viernes))
+    + ". Por defecto es la mitad del máximo, redondeando hacia abajo."
 )
 agrupar_ruta = st.sidebar.checkbox(
     "Agrupar preferentemente por Ruta el mismo día",
@@ -362,6 +531,7 @@ st.caption(
 firma_calculo = (
     int(horizonte),
     fecha_inicio.isoformat(),
+    redondeo,
     tuple(
         sorted(
             (actual, potencial, int(semanas))
@@ -384,6 +554,7 @@ vista = vista_editor(
     st.session_state.matriz_frecuencias,
     comercial_sel,
     fecha_inicio,
+    redondeo,
 )
 n_siguiente = int((vista["turno"] == TURNO_SIGUIENTE).sum()) if "turno" in vista.columns else 0
 if n_siguiente:
@@ -427,6 +598,16 @@ col_excel.download_button(
     key="descarga_xlsx",
 )
 
+_mostrar_panel_cuadre(
+    horizonte,
+    max_visitas,
+    cupo_viernes,
+    fecha_inicio,
+    dias,
+    estrategia,
+    redondeo,
+)
+
 if st.button("🚀 Generar Plan de Visitas", type="primary", key="generar"):
     if not dias:
         st.warning("Elige al menos un día laborable.")
@@ -441,6 +622,8 @@ if st.button("🚀 Generar Plan de Visitas", type="primary", key="generar"):
             dias=dias,
             matriz=st.session_state.matriz_frecuencias,
             estrategia=estrategia,
+            cupo_viernes=int(cupo_viernes),
+            redondeo=redondeo,
         )
         st.session_state.resultado = resultado
         st.session_state.plan_generated = True

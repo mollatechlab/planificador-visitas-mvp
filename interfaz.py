@@ -23,7 +23,9 @@ from planificador import (
     cupo_diario,
     generar_plan,
     normalizar_segmento,
+    panel_de_cuadre,
     preparar_clientes,
+    resolver_cupo_viernes,
     segmentar_clientes,
     validar_filas,
 )
@@ -36,6 +38,11 @@ ORDEN_POTENCIAL = ["A", "B", "C"]
 ETIQUETAS_ESTRATEGIA = {
     "Crecer (por defecto)": "crecer",
     "Defender clientes A": "defender_a",
+}
+
+ETIQUETAS_REDONDEO = {
+    "Hacia arriba": "arriba",
+    "Al más cercano": "cercano",
 }
 
 DIAS_LABORABLES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
@@ -105,6 +112,32 @@ COLUMNAS_FALTANTES = (
     "Visitas objetivo",
     "Planificadas",
     "Faltantes",
+)
+
+COLUMNAS_BALANCE = (
+    "Comercial",
+    "Huecos",
+    "Visitas a realizar",
+    "Saldo",
+    "Estado",
+)
+
+COLUMNAS_PREVIEW_REDUCIR = (
+    "Cliente",
+    "Actual",
+    "Potencial",
+    "Ruta",
+    "Visitas ahora",
+    "Visitas tras aceptar",
+)
+
+COLUMNAS_PREVIEW_MOVER = (
+    "Cliente",
+    "Actual",
+    "Potencial",
+    "Ruta",
+    "Visitas",
+    "Pasa a",
 )
 
 # Coordenadas aproximadas. La clave de búsqueda ignora mayúsculas y tildes.
@@ -241,10 +274,31 @@ def ruta_csv_defecto():
     return os.environ.get("PLANIFICADOR_CSV", "clientes_limpios.csv")
 
 
-def texto_cupo_viernes(max_visitas):
-    """Texto del cupo efectivo del viernes, con redondeo hacia abajo."""
-    cupo = cupo_diario(_VIERNES, int(max_visitas))
+def texto_cupo_viernes(max_visitas, cupo_viernes=None):
+    """Texto del cupo efectivo del viernes.
+
+    Sin segundo argumento es la mitad del máximo, hacia abajo.
+    """
+    cupo = cupo_diario(_VIERNES, int(max_visitas), cupo_viernes)
     return f"Viernes: {cupo} visitas/día"
+
+
+def cupo_viernes_efectivo(max_visitas, cupo_actual, max_anterior):
+    """Cupo del viernes que debe mostrar la barra.
+
+    Si no hay cifra, o la que hay es la mitad del máximo anterior, se usa
+    la mitad del máximo nuevo. Una cifra puesta a mano se conserva y se
+    recorta a 0..máximo.
+    """
+    maximo = int(max_visitas)
+    defecto = resolver_cupo_viernes(maximo, None)
+    if cupo_actual is None:
+        return defecto
+    cupo = int(cupo_actual)
+    if max_anterior is not None and int(max_anterior) != maximo:
+        if cupo == resolver_cupo_viernes(int(max_anterior), None):
+            return defecto
+    return resolver_cupo_viernes(maximo, cupo)
 
 
 def etiqueta_comercial(valor):
@@ -469,7 +523,10 @@ def configuracion_columnas():
             "editable": False,
             "width": "small",
             "help": (
-                "Calculadas con la matriz y el horizonte. No se editan. "
+                "Calculadas con la matriz, el horizonte y el redondeo de la barra. "
+                "Hacia arriba es el cálculo de siempre. "
+                "Al más cercano usa el entero más próximo y, si el cliente entra "
+                "en este plan, deja al menos 1 visita. "
                 "0 con turno Siguiente: este plan no le toca."
             ),
         },
@@ -520,7 +577,9 @@ def orden_columnas(df):
     return columnas
 
 
-def vista_editor(df, horizonte, matriz=None, comercial="Todos", fecha_inicio=None):
+def vista_editor(
+    df, horizonte, matriz=None, comercial="Todos", fecha_inicio=None, redondeo="arriba"
+):
     """Tabla del editor: segmentos, visitas recomendadas, turno y avisos.
 
     `segmento`, `visitas_recomendadas`, `turno` y `avisos` son de presentación.
@@ -534,6 +593,7 @@ def vista_editor(df, horizonte, matriz=None, comercial="Todos", fecha_inicio=Non
         matriz_frecuencias=matriz_eff,
         modelo="matriz",
         start_date=fecha_inicio,
+        redondeo=redondeo,
     )
     avisos = validar_filas(completo)
     vista = completo.copy()
@@ -705,6 +765,8 @@ def _parametros_plan(
     dias,
     matriz,
     estrategia,
+    cupo_viernes=None,
+    redondeo="arriba",
 ):
     if dias is None:
         dias = list(DIAS_LABORABLES)
@@ -720,6 +782,8 @@ def _parametros_plan(
         matriz_frecuencias=dict(MATRIZ_FRECUENCIAS if matriz is None else matriz),
         estrategia=estrategia,
         modelo="matriz",
+        cupo_viernes=cupo_viernes,
+        redondeo=redondeo,
     )
 
 
@@ -732,6 +796,8 @@ def generar_agendas(
     dias,
     matriz=None,
     estrategia="crecer",
+    cupo_viernes=None,
+    redondeo="arriba",
 ):
     """Una agenda por comercial (cada uno con su propio cupo) y las concatena.
 
@@ -745,7 +811,15 @@ def generar_agendas(
     if maestro.empty:
         return None
     params = _parametros_plan(
-        horizonte, max_visitas, agrupar_ruta, fecha_inicio, dias, matriz, estrategia
+        horizonte,
+        max_visitas,
+        agrupar_ruta,
+        fecha_inicio,
+        dias,
+        matriz,
+        estrategia,
+        cupo_viernes,
+        redondeo,
     )
     grupos = {}
     for indice, row in maestro.iterrows():
@@ -846,6 +920,8 @@ def planificar(
     dias=None,
     matriz=None,
     estrategia="crecer",
+    cupo_viernes=None,
+    redondeo="arriba",
 ):
     """Plan en modo matriz, más el cuadre y la tabla de faltantes."""
     maestro = asegurar_refs(df)
@@ -868,6 +944,8 @@ def planificar(
             dias,
             matriz,
             estrategia,
+            cupo_viernes,
+            redondeo,
         )
     params = _parametros_plan(
         horizonte,
@@ -877,6 +955,8 @@ def planificar(
         dias if dias else [],
         matriz,
         estrategia,
+        cupo_viernes,
+        redondeo,
     )
     cuadre = cuadrar_cobertura(
         universo if not universo.empty else maestro.iloc[0:0],
@@ -889,6 +969,8 @@ def planificar(
         matriz_frecuencias=params["matriz_frecuencias"],
         estrategia=estrategia,
         modelo="matriz",
+        cupo_viernes=params["cupo_viernes"],
+        redondeo=params["redondeo"],
     )
     return {
         "agenda": agenda,
@@ -1003,3 +1085,130 @@ def filas_mapa(agenda, fecha):
 
 def columnas_orden_dia(agenda):
     return [columna for columna in ("Cliente", "Localidad", "Ruta", "Tipo") if columna in agenda.columns]
+
+
+def calcular_panel(
+    df,
+    *,
+    horizonte=12,
+    max_visitas=8,
+    fecha_inicio=None,
+    dias=None,
+    matriz=None,
+    estrategia="crecer",
+    cupo_viernes=None,
+    redondeo="arriba",
+):
+    """Saldo y propuestas del maestro completo. No modifica `df`."""
+    maestro = asegurar_refs(df)
+    params = _parametros_plan(
+        horizonte,
+        max_visitas,
+        True,
+        fecha_inicio,
+        dias if dias else [],
+        matriz,
+        estrategia,
+        cupo_viernes,
+        redondeo,
+    )
+    return panel_de_cuadre(
+        maestro,
+        horizon_weeks=params["horizon_weeks"],
+        max_visits_day=params["max_visits_day"],
+        start_date=params["start_date"],
+        working_days=params["working_days"],
+        freq_map=None,
+        matriz_frecuencias=params["matriz_frecuencias"],
+        estrategia=estrategia,
+        modelo="matriz",
+        cupo_viernes=params["cupo_viernes"],
+        redondeo=params["redondeo"],
+    )
+
+
+def tabla_balance(panel):
+    """Tabla del saldo en vivo, con la fila Total al final."""
+    filas = []
+    for nombre, info in panel["por_comercial"].items():
+        filas.append(_fila_balance(nombre, info))
+    filas.append(_fila_balance("Total", panel["resumen"]))
+    return pd.DataFrame(filas, columns=list(COLUMNAS_BALANCE))
+
+
+def _fila_balance(nombre, info):
+    return {
+        "Comercial": nombre,
+        "Huecos": int(info["huecos"]),
+        "Visitas a realizar": int(info["visitas"]),
+        "Saldo": int(info["saldo"]),
+        "Estado": info["estado"],
+    }
+
+
+def tabla_preview(propuesta):
+    """Clientes que cambiarían si se acepta la propuesta. Sin referencias internas."""
+    cambios = propuesta.get("cambios") or []
+    if propuesta.get("tipo") == "mover":
+        filas = [
+            {
+                "Cliente": cambio["nombre"],
+                "Actual": cambio["actual"],
+                "Potencial": cambio["potencial"],
+                "Ruta": cambio["ruta"],
+                "Visitas": int(cambio["visitas"]),
+                "Pasa a": cambio["comercial_propuesto"],
+            }
+            for cambio in cambios
+        ]
+        return pd.DataFrame(filas, columns=list(COLUMNAS_PREVIEW_MOVER))
+    filas = [
+        {
+            "Cliente": cambio["nombre"],
+            "Actual": cambio["actual"],
+            "Potencial": cambio["potencial"],
+            "Ruta": cambio["ruta"],
+            "Visitas ahora": int(cambio["visitas"]),
+            "Visitas tras aceptar": int(cambio["visitas_propuestas"]),
+        }
+        for cambio in cambios
+    ]
+    return pd.DataFrame(filas, columns=list(COLUMNAS_PREVIEW_REDUCIR))
+
+
+def aplicar_propuesta(maestro, propuesta):
+    """Copia del maestro con la propuesta escrita en visitas manual o en el comercial.
+
+    Reducir fija `visitas_manual`. Mover cambia `comercial`. El resto de filas
+    no se toca. La copia entra en la descarga porque es el maestro de la sesión.
+    """
+    df = asegurar_refs(maestro)
+    if not propuesta or not propuesta.get("cambios"):
+        return df
+    tipo = propuesta.get("tipo")
+    if tipo not in {"reducir", "mover"}:
+        raise ValueError(f"Propuesta desconocida: {tipo!r}. Usa 'reducir' o 'mover'.")
+    salida = df.copy()
+    indice = {ref: i for i, ref in enumerate(salida["_ref"])}
+    for cambio in propuesta["cambios"]:
+        i = indice.get(cambio.get("_ref"))
+        if i is None:
+            continue
+        if tipo == "reducir":
+            salida.at[i, "visitas_manual"] = int(cambio["visitas_propuestas"])
+        else:
+            salida.at[i, "comercial"] = str(cambio["comercial_propuesto"])
+    return asegurar_refs(salida)
+
+
+def frase_saldo(saldo):
+    """Texto corto del saldo: de más, libres o ajustado."""
+    saldo = int(saldo)
+    if saldo < 0:
+        visitas = -saldo
+        palabra = "visita" if visitas == 1 else "visitas"
+        return f"{visitas} {palabra} por encima del cupo"
+    if saldo > 0:
+        palabra = "hueco libre" if saldo == 1 else "huecos libres"
+        return f"{saldo} {palabra}"
+    return "ajustado"

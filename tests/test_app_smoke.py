@@ -59,6 +59,8 @@ def test_smoke_con_maestro_de_ejemplo_genera_el_cuadre(monkeypatch):
     assert len(at.file_uploader) == 1
     assert at.selectbox(key="comercial_sel").value == "Todos"
     assert at.selectbox(key="estrategia_sel").value == "Crecer (por defecto)"
+    assert at.selectbox(key="redondeo_sel").value == "Hacia arriba"
+    assert int(at.number_input(key="cupo_viernes").value) == 4
     assert at.data_editor(key="editor_clientes").editing_mode == "dynamic"
     assert at.data_editor(key="editor_matriz").editing_mode == "fixed"
 
@@ -75,6 +77,9 @@ def test_smoke_con_maestro_de_ejemplo_genera_el_cuadre(monkeypatch):
     textos = " ".join(elemento.value for elemento in at.caption)
     assert "Viernes: 4 visitas/día" in textos
     assert "siguiente plan" in textos.casefold()
+    assert any(elemento.value == "Panel de cuadre" for elemento in at.subheader)
+    assert len(at.metric) >= 2
+    assert all("por encima" not in metrica.value for metrica in at.metric)
 
     filas_antes = len(at.session_state["clientes"])
     at.slider(key="horizonte").set_value(10).run()
@@ -111,3 +116,89 @@ def test_smoke_sin_fichero_el_cargador_sigue_disponible(tmp_path, monkeypatch):
     assert len(at.file_uploader) == 1
     assert at.data_editor(key="editor_clientes").editing_mode == "dynamic"
     assert len(at.session_state["clientes"]) == 0
+    assert any(elemento.value == "Panel de cuadre" for elemento in at.subheader)
+
+
+def _delta(metrica):
+    texto = metrica.proto.delta.strip().replace("−", "-").replace("+", "")
+    return int(float(texto))
+
+
+def test_smoke_redondeo_y_viernes_recalculan_sin_generar(monkeypatch):
+    monkeypatch.setenv("PLANIFICADOR_CSV", str(EJEMPLO))
+    at = _app(EJEMPLO)
+    assert not at.exception, at.exception
+    delta_inicial = _delta(next(m for m in at.metric if m.proto.label != "Total"))
+
+    at.number_input(key="cupo_viernes").set_value(0).run()
+    assert not at.exception, at.exception
+    assert int(at.number_input(key="cupo_viernes").value) == 0
+    textos = " ".join(elemento.value for elemento in at.caption)
+    assert "Viernes: 0 visitas/día" in textos
+    delta_sin_viernes = _delta(next(m for m in at.metric if m.proto.label != "Total"))
+    # 12 semanas × 4 viernes que pasan de 4 visitas a 0.
+    assert delta_sin_viernes == delta_inicial - 48
+
+    contenido = (
+        "comercial,codigo,nombre_comercial,localidad,ruta,tipo,observaciones,visitable\n"
+        "EJEMPLO Norte,COD-EJEMPLO-PB,EJEMPLO Cercano,EJEMPLOVILLE,RUTA-EJEMPLO,PB',DATOS FICTICIOS,True\n"
+    ).encode("utf-8")
+    at.file_uploader[0].upload("maestro_ejemplo.csv", contenido, "text/csv").run()
+    assert not at.exception, at.exception
+    editor = at.data_editor(key="editor_clientes").value
+    assert int(editor.loc[0, "visitas_recomendadas"]) == 3
+
+    at.selectbox(key="redondeo_sel").set_value("Al más cercano").run()
+    assert not at.exception, at.exception
+    editor = at.data_editor(key="editor_clientes").value
+    assert int(editor.loc[0, "visitas_recomendadas"]) == 2
+    assert editor.loc[0, "nombre_comercial"] == "EJEMPLO Cercano"
+
+
+def test_smoke_propuestas_con_aceptar_y_descartar(monkeypatch):
+    monkeypatch.setenv("PLANIFICADOR_CSV", str(EJEMPLO))
+    at = _app(EJEMPLO)
+    assert not at.exception, at.exception
+    # Horizonte corto y máximo bajo para que el ejemplo que subimos no quepa.
+    at.slider(key="horizonte").set_value(4).run()
+    at.slider(key="max_visitas").set_value(4).run()
+    assert not at.exception, at.exception
+    assert int(at.number_input(key="cupo_viernes").value) == 2
+
+    filas = ["comercial,codigo,nombre_comercial,localidad,ruta,tipo,observaciones,visitable,visitas_manual"]
+    for i in range(8):
+        filas.append(
+            f"EJEMPLO Norte,COD-EJEMPLO-N{i:02d},EJEMPLO Norte {i:02d},EJEMPLOVILLE,RUTA-EJEMPLO,C,DATOS FICTICIOS,True,10"
+        )
+    filas.append(
+        "EJEMPLO Sur,COD-EJEMPLO-S00,EJEMPLO Sur 00,EJEMPLOVILLE,RUTA-EJEMPLO,A,DATOS FICTICIOS,True,1"
+    )
+    contenido = ("\n".join(filas) + "\n").encode("utf-8")
+    at.file_uploader[0].upload("maestro_ejemplo.csv", contenido, "text/csv").run()
+    assert not at.exception, at.exception
+
+    norte = next(m for m in at.metric if m.proto.label == "EJEMPLO Norte")
+    assert "por encima" in norte.value
+    assert norte.proto.color == 0  # rojo
+    assert _delta(norte) < 0
+    claves = [boton.key for boton in at.button]
+    assert "aceptar-reducir-ejemplo-norte-origen" in claves
+    assert "descartar-reducir-ejemplo-norte-origen" in claves
+    assert "aceptar-mover-ejemplo-norte-ejemplo-sur" in claves
+
+    manuales = list(at.session_state["clientes"]["visitas_manual"])
+    at.button(key="descartar-reducir-ejemplo-norte-origen").click().run()
+    assert not at.exception, at.exception
+    assert list(at.session_state["clientes"]["visitas_manual"]) == manuales
+    assert "aceptar-reducir-ejemplo-norte-origen" not in [boton.key for boton in at.button]
+
+    at.button(key="aceptar-mover-ejemplo-norte-ejemplo-sur").click().run()
+    assert not at.exception, at.exception
+    maestro = at.session_state["clientes"]
+    movidos = int((maestro["comercial"] == "EJEMPLO Sur").sum()) - 1
+    assert movidos >= 1
+    assert any("Propuesta aceptada" in elemento.value for elemento in at.success)
+    norte_despues = next(m for m in at.metric if m.proto.label == "EJEMPLO Norte")
+    assert _delta(norte_despues) > _delta(norte)
+    # La descarga del maestro incluye el comercial nuevo: sigue en la tabla de la sesión.
+    assert "EJEMPLO Sur" in set(at.data_editor(key="editor_clientes").value["comercial"])
