@@ -1,10 +1,224 @@
+import ast
 import hashlib
+import importlib
 import os
+import sys
+import types
 from datetime import datetime, timedelta
 from io import BytesIO
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+
+# --- Recarga de módulos locales ---
+# Streamlit Community Cloud, al desplegar, sustituye los .py pero el proceso
+# de Python sigue con la copia vieja de los módulos locales en sys.modules.
+# app.py sí se vuelve a ejecutar y falla en `from interfaz import (...)` si esa
+# copia no tiene los nombres nuevos. Aquí se recargan solo cuando el fichero
+# cambió (o cuando no hay huella de lo que se cargó). Si no cambió, no se toca
+# el módulo: otra ejecución de la pantalla no pierde rendimiento ni invalida st.cache.
+
+_ATRIBUTO_HUELLA = "_huella_fuente_cargada"
+_ORDEN_PREFERIDO = ("planificador", "interfaz")
+
+
+def _raiz_app():
+    return Path(__file__).resolve().parent
+
+
+def _ruta_py(modulo):
+    fichero = getattr(modulo, "__file__", None)
+    if not fichero:
+        return None
+    ruta = Path(fichero)
+    if ruta.suffix == ".pyc":
+        if ruta.parent.name == "__pycache__":
+            ruta = ruta.parent.parent / f"{ruta.name.split('.')[0]}.py"
+        else:
+            ruta = ruta.with_suffix(".py")
+    if ruta.suffix != ".py":
+        return None
+    try:
+        ruta = ruta.resolve()
+    except OSError:
+        return None
+    if not ruta.is_file():
+        return None
+    return ruta
+
+
+def _modulos_locales_cargados():
+    raiz = _raiz_app()
+    encontrados = []
+    for nombre, modulo in list(sys.modules.items()):
+        if not nombre or "." in nombre or not isinstance(modulo, types.ModuleType):
+            continue
+        ruta = _ruta_py(modulo)
+        if ruta is None or ruta.parent != raiz or ruta.name == "app.py":
+            continue
+        if ruta.stem != nombre:
+            continue
+        encontrados.append((nombre, ruta))
+    return encontrados
+
+
+def _hash_fuente(ruta):
+    return hashlib.sha256(ruta.read_bytes()).hexdigest()
+
+
+def _huella_completa(ruta):
+    datos = ruta.stat()
+    return (datos.st_mtime_ns, datos.st_size, _hash_fuente(ruta))
+
+
+def _fuente_obsoleta(modulo, ruta):
+    """True si hay que recargar.
+
+    La vía rápida es fecha de modificación y tamaño: si coinciden, no se lee
+    el fichero. Si esa pareja cambió, el SHA-256 decide. Mismo contenido con
+    otra fecha solo actualiza la huella. Sin huella (módulo arrastrado de un
+    despliegue anterior) se considera obsoleto: la fecha del fichero ya es la
+    nueva y no dice qué hay en memoria.
+    """
+    try:
+        datos = ruta.stat()
+    except OSError:
+        return False
+    stat = (datos.st_mtime_ns, datos.st_size)
+    previa = getattr(modulo, _ATRIBUTO_HUELLA, None)
+    if not isinstance(previa, tuple) or len(previa) != 3:
+        return True
+    if previa[0] == stat[0] and previa[1] == stat[1]:
+        return False
+    try:
+        digest = _hash_fuente(ruta)
+    except OSError:
+        return True
+    if previa[2] == digest:
+        setattr(modulo, _ATRIBUTO_HUELLA, (stat[0], stat[1], digest))
+        return False
+    return True
+
+
+def _anotar_huella(modulo, ruta):
+    setattr(modulo, _ATRIBUTO_HUELLA, _huella_completa(ruta))
+
+
+def _dependencias_locales(ruta, conocidos):
+    try:
+        arbol = ast.parse(ruta.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return set()
+    deps = set()
+    for nodo in ast.walk(arbol):
+        modulos = []
+        if isinstance(nodo, ast.Import):
+            modulos = [alias.name for alias in nodo.names]
+        elif isinstance(nodo, ast.ImportFrom) and nodo.level == 0 and nodo.module:
+            modulos = [nodo.module]
+        for modulo in modulos:
+            base = modulo.split(".")[0]
+            if base in conocidos:
+                deps.add(base)
+    return deps
+
+
+def _grafo_local(rutas):
+    conocidos = set(rutas)
+    return {
+        nombre: _dependencias_locales(ruta, conocidos) - {nombre}
+        for nombre, ruta in rutas.items()
+    }
+
+
+def _orden_de_dependencias(deps):
+    """Dependencias primero. A igualdad, planificador antes que interfaz."""
+    preferencia = {nombre: indice for indice, nombre in enumerate(_ORDEN_PREFERIDO)}
+    pendientes = set(deps)
+    orden = []
+    while pendientes:
+        listos = [
+            nombre
+            for nombre in pendientes
+            if deps.get(nombre, set()).isdisjoint(pendientes)
+        ]
+        if not listos:
+            listos = list(pendientes)
+        listos.sort(key=lambda nombre: (preferencia.get(nombre, len(preferencia)), nombre))
+        elegido = listos[0]
+        orden.append(elegido)
+        pendientes.remove(elegido)
+    return orden
+
+
+def _con_dependientes(obsoletos, deps):
+    inverso = {nombre: set() for nombre in deps}
+    for nombre, bases in deps.items():
+        for base in bases:
+            inverso.setdefault(base, set()).add(nombre)
+    cola = list(obsoletos)
+    resultado = set(obsoletos)
+    while cola:
+        actual = cola.pop()
+        for dependiente in inverso.get(actual, ()):
+            if dependiente not in resultado:
+                resultado.add(dependiente)
+                cola.append(dependiente)
+    return resultado
+
+
+def recargar_modulos_locales_obsoletos():
+    """Recarga módulos locales viejos. Devuelve los nombres recargados, en orden."""
+    cargados = _modulos_locales_cargados()
+    if not cargados:
+        return []
+    rutas = dict(cargados)
+    obsoletos = [
+        nombre
+        for nombre, ruta in cargados
+        if _fuente_obsoleta(sys.modules[nombre], ruta)
+    ]
+    if not obsoletos:
+        return []
+    deps = _grafo_local(rutas)
+    a_recargar = _con_dependientes(obsoletos, deps)
+    orden = [nombre for nombre in _orden_de_dependencias(deps) if nombre in a_recargar]
+    recargados = []
+    for nombre in orden:
+        modulo = sys.modules.get(nombre)
+        if modulo is None:
+            continue
+        importlib.reload(modulo)
+        ruta = rutas.get(nombre)
+        if ruta is not None and sys.modules.get(nombre) is not None:
+            try:
+                _anotar_huella(sys.modules[nombre], ruta)
+            except OSError:
+                pass
+        recargados.append(nombre)
+    return recargados
+
+
+def marcar_modulos_recien_importados(ya_presentes):
+    """Anota la huella de los módulos locales importados ahora, sin recargarlos."""
+    for nombre, ruta in _modulos_locales_cargados():
+        if nombre in ya_presentes:
+            continue
+        modulo = sys.modules.get(nombre)
+        if modulo is None or getattr(modulo, _ATRIBUTO_HUELLA, None) is not None:
+            continue
+        try:
+            _anotar_huella(modulo, ruta)
+        except OSError:
+            continue
+
+
+# --- Fin recarga de módulos locales ---
+
+# Antes de importar: si el proceso conserva módulos viejos, recargarlos.
+_ya_importados = set(sys.modules)
+recargar_modulos_locales_obsoletos()
 
 from interfaz import (
     COLUMNAS_SOLO_LECTURA,
@@ -43,6 +257,8 @@ from interfaz import (
     vista_editor,
 )
 from planificador import TURNO_SIGUIENTE
+
+marcar_modulos_recien_importados(_ya_importados)
 
 st.set_page_config(page_title="Planificador de Visitas MVP", layout="wide")
 
