@@ -23,8 +23,13 @@ from planificador import (
     cupo_diario,
     generar_plan,
     normalizar_segmento,
+    panel_de_cuadre,
+    periodos_solapados,
+    periodos_viernes_defecto,
     preparar_clientes,
+    resolver_cupo_viernes,
     segmentar_clientes,
+    sincronizar_periodos_viernes,
     validar_filas,
 )
 
@@ -36,6 +41,11 @@ ORDEN_POTENCIAL = ["A", "B", "C"]
 ETIQUETAS_ESTRATEGIA = {
     "Crecer (por defecto)": "crecer",
     "Defender clientes A": "defender_a",
+}
+
+ETIQUETAS_REDONDEO = {
+    "Hacia arriba": "arriba",
+    "Al más cercano": "cercano",
 }
 
 DIAS_LABORABLES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
@@ -105,6 +115,32 @@ COLUMNAS_FALTANTES = (
     "Visitas objetivo",
     "Planificadas",
     "Faltantes",
+)
+
+COLUMNAS_BALANCE = (
+    "Comercial",
+    "Huecos",
+    "Visitas a realizar",
+    "Saldo",
+    "Estado",
+)
+
+COLUMNAS_PREVIEW_REDUCIR = (
+    "Cliente",
+    "Actual",
+    "Potencial",
+    "Ruta",
+    "Visitas ahora",
+    "Visitas tras aceptar",
+)
+
+COLUMNAS_PREVIEW_MOVER = (
+    "Cliente",
+    "Actual",
+    "Potencial",
+    "Ruta",
+    "Visitas",
+    "Pasa a",
 )
 
 # Coordenadas aproximadas. La clave de búsqueda ignora mayúsculas y tildes.
@@ -241,10 +277,203 @@ def ruta_csv_defecto():
     return os.environ.get("PLANIFICADOR_CSV", "clientes_limpios.csv")
 
 
-def texto_cupo_viernes(max_visitas):
-    """Texto del cupo efectivo del viernes, con redondeo hacia abajo."""
-    cupo = cupo_diario(_VIERNES, int(max_visitas))
+def texto_cupo_viernes(max_visitas, cupo_viernes=None):
+    """Texto del cupo efectivo del viernes.
+
+    Sin segundo argumento es la mitad del máximo, hacia abajo.
+    """
+    cupo = cupo_diario(_VIERNES, int(max_visitas), cupo_viernes)
     return f"Viernes: {cupo} visitas/día"
+
+
+def cupo_viernes_efectivo(max_visitas, cupo_actual, max_anterior):
+    """Cupo del viernes que debe mostrar la barra.
+
+    Si no hay cifra, o la que hay es la mitad del máximo anterior, se usa
+    la mitad del máximo nuevo. Una cifra puesta a mano se conserva y se
+    recorta a 0..máximo.
+    """
+    maximo = int(max_visitas)
+    defecto = resolver_cupo_viernes(maximo, None)
+    if cupo_actual is None:
+        return defecto
+    cupo = int(cupo_actual)
+    if max_anterior is not None and int(max_anterior) != maximo:
+        if cupo == resolver_cupo_viernes(int(max_anterior), None):
+            return defecto
+    return resolver_cupo_viernes(maximo, cupo)
+
+
+COLUMNAS_PERIODOS = ("nombre", "inicio", "fin", "visitas", "_id")
+
+
+def _parse_dia_mes(valor):
+    """Lee un día/mes. None si no es una fecha real (el 29/2 sí vale)."""
+    if isinstance(valor, bool) or _vacio(valor):
+        return None
+    texto = str(valor).strip().lower()
+    if not texto or texto == "nan":
+        return None
+    texto = texto.replace("-", "/").replace(".", "/").replace(" ", "")
+    partes = texto.split("/")
+    if len(partes) != 2 or not partes[0].isdigit() or not partes[1].isdigit():
+        return None
+    dia = int(partes[0])
+    mes = int(partes[1])
+    try:
+        date(2024, mes, dia)
+    except ValueError:
+        return None
+    return dia, mes
+
+
+def _texto_dia_mes(dia, mes):
+    return f"{int(dia)}/{int(mes)}"
+
+
+def _id_periodo_nuevo(usados):
+    cursor = 1
+    while f"p{cursor}" in usados:
+        cursor += 1
+    identificador = f"p{cursor}"
+    usados.add(identificador)
+    return identificador
+
+
+def periodos_a_tabla(periodos):
+    """Tabla de la barra: nombre, inicio, fin y visitas del viernes."""
+    filas = []
+    for periodo in periodos:
+        if periodo.get("inicio_texto"):
+            inicio = str(periodo["inicio_texto"])
+        elif periodo.get("dia_inicio") and periodo.get("mes_inicio"):
+            inicio = _texto_dia_mes(periodo["dia_inicio"], periodo["mes_inicio"])
+        else:
+            inicio = ""
+        if periodo.get("fin_texto"):
+            fin = str(periodo["fin_texto"])
+        elif periodo.get("dia_fin") and periodo.get("mes_fin"):
+            fin = _texto_dia_mes(periodo["dia_fin"], periodo["mes_fin"])
+        else:
+            fin = ""
+        filas.append(
+            {
+                "nombre": periodo.get("nombre") or "",
+                "inicio": inicio,
+                "fin": fin,
+                "visitas": int(periodo.get("visitas") or 0),
+                "_id": periodo.get("id") or "",
+            }
+        )
+    if not filas:
+        return pd.DataFrame(columns=list(COLUMNAS_PERIODOS))
+    return pd.DataFrame(filas, columns=list(COLUMNAS_PERIODOS))
+
+
+def tabla_a_periodos(tabla, anteriores, max_visitas):
+    """Lee la tabla editada. Devuelve periodos y avisos, sin aplicar el solape.
+
+    Un número distinto del que ya tenía el periodo deja de seguir al defecto.
+    Una fila nueva sin número usa la mitad del máximo y la sigue.
+    """
+    maximo = int(max_visitas)
+    previos = {periodo.get("id"): periodo for periodo in anteriores or []}
+    usados = set(previos)
+    periodos = []
+    avisos = []
+    if tabla is None or len(tabla) == 0:
+        return [], avisos
+    registros = tabla.to_dict(orient="records")
+    for indice, row in enumerate(registros):
+        identificador = _ref_texto(row.get("_id", "")) if "_id" in row else ""
+        previo = previos.get(identificador) if identificador else None
+        if previo is None and not identificador and indice < len(anteriores or []):
+            previo = (anteriores or [])[indice]
+            identificador = previo.get("id") or ""
+        if identificador in {periodo.get("id") for periodo in periodos}:
+            previo = None
+            identificador = ""
+        if not identificador:
+            identificador = _id_periodo_nuevo(usados)
+        else:
+            usados.add(identificador)
+        nombre = _texto(row.get("nombre", "")) or (previo.get("nombre") if previo else "") or f"Periodo {indice + 1}"
+        inicio_txt = _texto(row.get("inicio", ""))
+        fin_txt = _texto(row.get("fin", ""))
+        inicio = _parse_dia_mes(inicio_txt)
+        fin = _parse_dia_mes(fin_txt)
+        visitas_leidas = visitas_manual_o_vacio(row.get("visitas"))
+        if previo is not None and not _vacio(visitas_leidas) and int(visitas_leidas) == int(previo.get("visitas", -1)):
+            defecto = previo.get("defecto") or "fijo"
+        elif _vacio(visitas_leidas):
+            defecto = "mitad"
+        elif previo is not None and previo.get("defecto") == "cero" and int(visitas_leidas) == 0:
+            defecto = "cero"
+        elif int(visitas_leidas) == maximo // 2 and (previo is None or previo.get("defecto") == "mitad"):
+            defecto = "mitad"
+        else:
+            defecto = "fijo"
+        if defecto == "mitad":
+            visitas = maximo // 2
+        elif defecto == "cero":
+            visitas = 0
+        else:
+            visitas = resolver_cupo_viernes(maximo, 0 if _vacio(visitas_leidas) else visitas_leidas)
+        valido = inicio is not None and fin is not None
+        if not valido:
+            avisos.append(
+                f"«{nombre}» tiene una fecha que no es un día/mes válido. Ese periodo no se aplica."
+            )
+        periodo = {
+            "id": identificador,
+            "nombre": nombre,
+            "dia_inicio": None if inicio is None else inicio[0],
+            "mes_inicio": None if inicio is None else inicio[1],
+            "dia_fin": None if fin is None else fin[0],
+            "mes_fin": None if fin is None else fin[1],
+            "inicio_texto": inicio_txt or ("" if inicio is None else _texto_dia_mes(*inicio)),
+            "fin_texto": fin_txt or ("" if fin is None else _texto_dia_mes(*fin)),
+            "visitas": int(visitas),
+            "defecto": defecto,
+            "valido": valido,
+        }
+        if valido:
+            periodo["inicio_texto"] = _texto_dia_mes(*inicio)
+            periodo["fin_texto"] = _texto_dia_mes(*fin)
+        periodos.append(periodo)
+    for primero, segundo in periodos_solapados(periodos):
+        avisos.append(
+            f"«{primero}» y «{segundo}» se solapan. Cuenta el que está más arriba."
+        )
+    return periodos, avisos
+
+
+def periodos_iguales(izquierdos, derechos):
+    if len(izquierdos) != len(derechos):
+        return False
+    campos = (
+        "id",
+        "nombre",
+        "dia_inicio",
+        "mes_inicio",
+        "dia_fin",
+        "mes_fin",
+        "inicio_texto",
+        "fin_texto",
+        "visitas",
+        "defecto",
+        "valido",
+    )
+    for izquierdo, derecho in zip(izquierdos, derechos):
+        for campo in campos:
+            if izquierdo.get(campo) != derecho.get(campo):
+                return False
+    return True
+
+
+def periodos_aplicables(periodos):
+    """Los que el motor puede usar, en el orden de la tabla."""
+    return [periodo for periodo in periodos if periodo.get("valido", True)]
 
 
 def etiqueta_comercial(valor):
@@ -469,7 +698,10 @@ def configuracion_columnas():
             "editable": False,
             "width": "small",
             "help": (
-                "Calculadas con la matriz y el horizonte. No se editan. "
+                "Calculadas con la matriz, el horizonte y el redondeo de la barra. "
+                "Hacia arriba es el cálculo de siempre. "
+                "Al más cercano usa el entero más próximo y, si el cliente entra "
+                "en este plan, deja al menos 1 visita. "
                 "0 con turno Siguiente: este plan no le toca."
             ),
         },
@@ -520,7 +752,9 @@ def orden_columnas(df):
     return columnas
 
 
-def vista_editor(df, horizonte, matriz=None, comercial="Todos", fecha_inicio=None):
+def vista_editor(
+    df, horizonte, matriz=None, comercial="Todos", fecha_inicio=None, redondeo="arriba"
+):
     """Tabla del editor: segmentos, visitas recomendadas, turno y avisos.
 
     `segmento`, `visitas_recomendadas`, `turno` y `avisos` son de presentación.
@@ -534,6 +768,7 @@ def vista_editor(df, horizonte, matriz=None, comercial="Todos", fecha_inicio=Non
         matriz_frecuencias=matriz_eff,
         modelo="matriz",
         start_date=fecha_inicio,
+        redondeo=redondeo,
     )
     avisos = validar_filas(completo)
     vista = completo.copy()
@@ -705,6 +940,9 @@ def _parametros_plan(
     dias,
     matriz,
     estrategia,
+    cupo_viernes=None,
+    redondeo="arriba",
+    periodos_viernes=None,
 ):
     if dias is None:
         dias = list(DIAS_LABORABLES)
@@ -720,6 +958,9 @@ def _parametros_plan(
         matriz_frecuencias=dict(MATRIZ_FRECUENCIAS if matriz is None else matriz),
         estrategia=estrategia,
         modelo="matriz",
+        cupo_viernes=cupo_viernes,
+        redondeo=redondeo,
+        periodos_viernes=periodos_viernes,
     )
 
 
@@ -732,6 +973,9 @@ def generar_agendas(
     dias,
     matriz=None,
     estrategia="crecer",
+    cupo_viernes=None,
+    redondeo="arriba",
+    periodos_viernes=None,
 ):
     """Una agenda por comercial (cada uno con su propio cupo) y las concatena.
 
@@ -745,7 +989,16 @@ def generar_agendas(
     if maestro.empty:
         return None
     params = _parametros_plan(
-        horizonte, max_visitas, agrupar_ruta, fecha_inicio, dias, matriz, estrategia
+        horizonte,
+        max_visitas,
+        agrupar_ruta,
+        fecha_inicio,
+        dias,
+        matriz,
+        estrategia,
+        cupo_viernes,
+        redondeo,
+        periodos_viernes,
     )
     grupos = {}
     for indice, row in maestro.iterrows():
@@ -846,6 +1099,9 @@ def planificar(
     dias=None,
     matriz=None,
     estrategia="crecer",
+    cupo_viernes=None,
+    redondeo="arriba",
+    periodos_viernes=None,
 ):
     """Plan en modo matriz, más el cuadre y la tabla de faltantes."""
     maestro = asegurar_refs(df)
@@ -868,6 +1124,9 @@ def planificar(
             dias,
             matriz,
             estrategia,
+            cupo_viernes,
+            redondeo,
+            periodos_viernes,
         )
     params = _parametros_plan(
         horizonte,
@@ -877,6 +1136,9 @@ def planificar(
         dias if dias else [],
         matriz,
         estrategia,
+        cupo_viernes,
+        redondeo,
+        periodos_viernes,
     )
     cuadre = cuadrar_cobertura(
         universo if not universo.empty else maestro.iloc[0:0],
@@ -889,6 +1151,9 @@ def planificar(
         matriz_frecuencias=params["matriz_frecuencias"],
         estrategia=estrategia,
         modelo="matriz",
+        cupo_viernes=params["cupo_viernes"],
+        redondeo=params["redondeo"],
+        periodos_viernes=params["periodos_viernes"],
     )
     return {
         "agenda": agenda,
@@ -1003,3 +1268,133 @@ def filas_mapa(agenda, fecha):
 
 def columnas_orden_dia(agenda):
     return [columna for columna in ("Cliente", "Localidad", "Ruta", "Tipo") if columna in agenda.columns]
+
+
+def calcular_panel(
+    df,
+    *,
+    horizonte=12,
+    max_visitas=8,
+    fecha_inicio=None,
+    dias=None,
+    matriz=None,
+    estrategia="crecer",
+    cupo_viernes=None,
+    redondeo="arriba",
+    periodos_viernes=None,
+):
+    """Saldo y propuestas del maestro completo. No modifica `df`."""
+    maestro = asegurar_refs(df)
+    params = _parametros_plan(
+        horizonte,
+        max_visitas,
+        True,
+        fecha_inicio,
+        dias if dias else [],
+        matriz,
+        estrategia,
+        cupo_viernes,
+        redondeo,
+        periodos_viernes,
+    )
+    return panel_de_cuadre(
+        maestro,
+        horizon_weeks=params["horizon_weeks"],
+        max_visits_day=params["max_visits_day"],
+        start_date=params["start_date"],
+        working_days=params["working_days"],
+        freq_map=None,
+        matriz_frecuencias=params["matriz_frecuencias"],
+        estrategia=estrategia,
+        modelo="matriz",
+        cupo_viernes=params["cupo_viernes"],
+        redondeo=params["redondeo"],
+        periodos_viernes=params["periodos_viernes"],
+    )
+
+
+def tabla_balance(panel):
+    """Tabla del saldo en vivo, con la fila Total al final."""
+    filas = []
+    for nombre, info in panel["por_comercial"].items():
+        filas.append(_fila_balance(nombre, info))
+    filas.append(_fila_balance("Total", panel["resumen"]))
+    return pd.DataFrame(filas, columns=list(COLUMNAS_BALANCE))
+
+
+def _fila_balance(nombre, info):
+    return {
+        "Comercial": nombre,
+        "Huecos": int(info["huecos"]),
+        "Visitas a realizar": int(info["visitas"]),
+        "Saldo": int(info["saldo"]),
+        "Estado": info["estado"],
+    }
+
+
+def tabla_preview(propuesta):
+    """Clientes que cambiarían si se acepta la propuesta. Sin referencias internas."""
+    cambios = propuesta.get("cambios") or []
+    if propuesta.get("tipo") == "mover":
+        filas = [
+            {
+                "Cliente": cambio["nombre"],
+                "Actual": cambio["actual"],
+                "Potencial": cambio["potencial"],
+                "Ruta": cambio["ruta"],
+                "Visitas": int(cambio["visitas"]),
+                "Pasa a": cambio["comercial_propuesto"],
+            }
+            for cambio in cambios
+        ]
+        return pd.DataFrame(filas, columns=list(COLUMNAS_PREVIEW_MOVER))
+    filas = [
+        {
+            "Cliente": cambio["nombre"],
+            "Actual": cambio["actual"],
+            "Potencial": cambio["potencial"],
+            "Ruta": cambio["ruta"],
+            "Visitas ahora": int(cambio["visitas"]),
+            "Visitas tras aceptar": int(cambio["visitas_propuestas"]),
+        }
+        for cambio in cambios
+    ]
+    return pd.DataFrame(filas, columns=list(COLUMNAS_PREVIEW_REDUCIR))
+
+
+def aplicar_propuesta(maestro, propuesta):
+    """Copia del maestro con la propuesta escrita en visitas manual o en el comercial.
+
+    Reducir fija `visitas_manual`. Mover cambia `comercial`. El resto de filas
+    no se toca. La copia entra en la descarga porque es el maestro de la sesión.
+    """
+    df = asegurar_refs(maestro)
+    if not propuesta or not propuesta.get("cambios"):
+        return df
+    tipo = propuesta.get("tipo")
+    if tipo not in {"reducir", "mover"}:
+        raise ValueError(f"Propuesta desconocida: {tipo!r}. Usa 'reducir' o 'mover'.")
+    salida = df.copy()
+    indice = {ref: i for i, ref in enumerate(salida["_ref"])}
+    for cambio in propuesta["cambios"]:
+        i = indice.get(cambio.get("_ref"))
+        if i is None:
+            continue
+        if tipo == "reducir":
+            salida.at[i, "visitas_manual"] = int(cambio["visitas_propuestas"])
+        else:
+            salida.at[i, "comercial"] = str(cambio["comercial_propuesto"])
+    return asegurar_refs(salida)
+
+
+def frase_saldo(saldo):
+    """Texto corto del saldo: de más, libres o ajustado."""
+    saldo = int(saldo)
+    if saldo < 0:
+        visitas = -saldo
+        palabra = "visita" if visitas == 1 else "visitas"
+        return f"{visitas} {palabra} por encima del cupo"
+    if saldo > 0:
+        palabra = "hueco libre" if saldo == 1 else "huecos libres"
+        return f"{saldo} {palabra}"
+    return "ajustado"
