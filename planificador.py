@@ -636,13 +636,125 @@ def resolver_cupo_viernes(max_visits_day, cupo_viernes=None):
     return cupo
 
 
-def cupo_diario(dia, max_visits_day, cupo_viernes=None):
-    """Los viernes (`weekday() == 4`) usan `cupo_viernes`.
+def _periodo_viernes(identificador, nombre, dia_inicio, mes_inicio, dia_fin, mes_fin, visitas, defecto):
+    return {
+        "id": identificador,
+        "nombre": nombre,
+        "dia_inicio": int(dia_inicio),
+        "mes_inicio": int(mes_inicio),
+        "dia_fin": int(dia_fin),
+        "mes_fin": int(mes_fin),
+        "inicio_texto": f"{int(dia_inicio)}/{int(mes_inicio)}",
+        "fin_texto": f"{int(dia_fin)}/{int(mes_fin)}",
+        "visitas": int(visitas),
+        "defecto": defecto,
+        "valido": True,
+    }
 
-    Si no se pasa, el viernes sigue a la mitad del máximo, hacia abajo.
-    El resto de días usa el máximo entero.
+
+def periodos_viernes_defecto(max_visits_day):
+    """Invierno sin viernes (1/10–31/3) y verano a la mitad (1/4–30/9).
+
+    Los dos se repiten cada año. El invierno cruza el cambio de año.
+    """
+    mitad = int(max_visits_day) // 2
+    return [
+        _periodo_viernes("invierno", "Invierno", 1, 10, 31, 3, 0, "cero"),
+        _periodo_viernes("verano", "Verano", 1, 4, 30, 9, mitad, "mitad"),
+    ]
+
+
+def sincronizar_periodos_viernes(periodos, max_visits_day):
+    """Recalcula el cupo de cada periodo según su criterio.
+
+    `mitad` sigue al máximo hacia abajo. `cero` se queda en 0. `fijo` conserva
+    el número y se recorta a 0..máximo.
+    """
+    maximo = int(max_visits_day)
+    salida = []
+    for periodo in periodos:
+        copia = dict(periodo)
+        defecto = copia.get("defecto") or "fijo"
+        if defecto == "mitad":
+            copia["visitas"] = maximo // 2
+            copia["defecto"] = "mitad"
+        elif defecto == "cero":
+            copia["visitas"] = 0
+            copia["defecto"] = "cero"
+        else:
+            copia["visitas"] = resolver_cupo_viernes(maximo, copia.get("visitas", 0))
+            copia["defecto"] = "fijo"
+        salida.append(copia)
+    return salida
+
+
+def fecha_en_periodo(fecha, periodo):
+    """True si el día y el mes caen en el periodo, inclusive, aunque cruce el año."""
+    if not periodo.get("valido", True):
+        return False
+    try:
+        ini = (int(periodo["mes_inicio"]), int(periodo["dia_inicio"]))
+        fin = (int(periodo["mes_fin"]), int(periodo["dia_fin"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if isinstance(fecha, datetime):
+        fecha = fecha.date()
+    actual = (fecha.month, fecha.day)
+    if ini <= fin:
+        return ini <= actual <= fin
+    return actual >= ini or actual <= fin
+
+
+def _solapan_periodos(izquierdo, derecho):
+    for mes in range(1, 13):
+        for dia in range(1, 32):
+            try:
+                fecha = date(2024, mes, dia)
+            except ValueError:
+                continue
+            if fecha_en_periodo(fecha, izquierdo) and fecha_en_periodo(fecha, derecho):
+                return True
+    return False
+
+
+def periodos_solapados(periodos):
+    """Pares de nombres que se pisan. El orden es el de la tabla."""
+    validos = [periodo for periodo in periodos if periodo.get("valido", True)]
+    pares = []
+    for indice, primero in enumerate(validos):
+        for segundo in validos[indice + 1 :]:
+            if _solapan_periodos(primero, segundo):
+                pares.append(
+                    (
+                        primero.get("nombre") or "Sin nombre",
+                        segundo.get("nombre") or "Sin nombre",
+                    )
+                )
+    return pares
+
+
+def cupo_viernes_en_fecha(dia, max_visits_day, periodos):
+    """Cupo del viernes según el primer periodo que cubre el día.
+
+    Si ninguno lo cubre, es la mitad del máximo, hacia abajo.
+    """
+    fecha = dia.date() if isinstance(dia, datetime) else dia
+    for periodo in periodos or []:
+        if fecha_en_periodo(fecha, periodo):
+            return resolver_cupo_viernes(max_visits_day, periodo.get("visitas"))
+    return resolver_cupo_viernes(max_visits_day, None)
+
+
+def cupo_diario(dia, max_visits_day, cupo_viernes=None, periodos=None):
+    """Los viernes (`weekday() == 4`) usan el periodo o, si no hay, `cupo_viernes`.
+
+    Sin periodos y sin cupo, el viernes sigue a la mitad del máximo, hacia abajo.
+    Con periodos, el primero que cubre el día manda y un viernes sin periodo
+    usa esa misma mitad. El resto de días usa el máximo entero.
     """
     if dia.weekday() == 4:
+        if periodos is not None:
+            return cupo_viernes_en_fecha(dia, max_visits_day, periodos)
         return resolver_cupo_viernes(max_visits_day, cupo_viernes)
     return max_visits_day
 
@@ -673,11 +785,16 @@ def dias_del_horizonte(horizon_weeks, start_date, working_days):
 
 
 def huecos_disponibles(
-    horizon_weeks, max_visits_day, start_date, working_days, cupo_viernes=None
+    horizon_weeks,
+    max_visits_day,
+    start_date,
+    working_days,
+    cupo_viernes=None,
+    periodos=None,
 ):
-    """Suma de cupos del horizonte. El viernes usa `cupo_viernes` (o la mitad)."""
+    """Suma de cupos del horizonte. Cada viernes usa su periodo, si lo hay."""
     return sum(
-        cupo_diario(dia, max_visits_day, cupo_viernes)
+        cupo_diario(dia, max_visits_day, cupo_viernes, periodos)
         for dia in dias_del_horizonte(horizon_weeks, start_date, working_days)
     )
 
@@ -699,7 +816,7 @@ def _tipo_visible(client):
     return actual
 
 
-def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None):
+def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None, periodos=None):
     carga = {dia: [] for dia in dias}
     cuenta = {dia: 0 for dia in dias}
     vistos = {dia: set() for dia in dias}
@@ -722,7 +839,7 @@ def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None
             candidatos = [
                 dia
                 for dia in dias
-                if cuenta[dia] < cupo_diario(dia, max_visits_day, cupo_viernes) and client_id not in vistos[dia]
+                if cuenta[dia] < cupo_diario(dia, max_visits_day, cupo_viernes, periodos) and client_id not in vistos[dia]
             ]
             if not candidatos:
                 break
@@ -807,15 +924,17 @@ def generar_plan(
     modelo=None,
     cupo_viernes=None,
     redondeo="arriba",
+    periodos_viernes=None,
 ):
     """Devuelve la agenda, o None si no hay clientes visitables con segmento válido.
 
     La firma posicional es la de `app.py`. Con `freq_map` y tipos A/B/C/P se
-    conserva ese reparto. El viernes, si no se pasa `cupo_viernes`, sigue a
-    la mitad del máximo. `modelo="matriz"`, una matriz propia o códigos con
-    prima usan la segmentación en dos ejes. `redondeo="arriba"` es el cálculo
-    de siempre; `"cercano"` redondea al entero más próximo, con al menos 1
-    visita si el cliente entra en el plan.
+    conserva ese reparto. El viernes, si no se pasan periodos ni
+    `cupo_viernes`, sigue a la mitad del máximo. Con periodos, cada viernes
+    usa el primero que cubre ese día. `modelo="matriz"`, una matriz propia o
+    códigos con prima usan la segmentación en dos ejes. `redondeo="arriba"`
+    es el cálculo de siempre; `"cercano"` redondea al entero más próximo, con
+    al menos 1 visita si el cliente entra en el plan.
     """
     if working_days is None:
         working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
@@ -857,7 +976,14 @@ def generar_plan(
     )
     dias = dias_del_horizonte(horizon_weeks, start_date, working_days)
     return _filas_agenda(
-        _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes)
+        _repartir(
+            visitables,
+            dias,
+            max_visits_day,
+            prefer_routes,
+            cupo_viernes,
+            periodos_viernes,
+        )
     )
 
 
@@ -972,6 +1098,7 @@ def cuadrar_cobertura(
     modelo=None,
     cupo_viernes=None,
     redondeo="arriba",
+    periodos_viernes=None,
 ):
     """Cobertura y capacidad por comercial, más el resumen global.
 
@@ -1003,7 +1130,12 @@ def cuadrar_cobertura(
     if "visitable" in enriquecido.columns:
         enriquecido = enriquecido[enriquecido["visitable"] == True].copy()  # noqa: E712
     huecos = huecos_disponibles(
-        horizon_weeks, max_visits_day, start_date, working_days, cupo_viernes
+        horizon_weeks,
+        max_visits_day,
+        start_date,
+        working_days,
+        cupo_viernes,
+        periodos_viernes,
     )
     conteo = _conteo_agenda(agenda, enriquecido)
 
@@ -1283,6 +1415,7 @@ def panel_de_cuadre(
     modelo=None,
     cupo_viernes=None,
     redondeo="arriba",
+    periodos_viernes=None,
 ):
     """Saldo en vivo por comercial y propuestas que todavía no se han aplicado.
 
@@ -1310,7 +1443,12 @@ def panel_de_cuadre(
         redondeo,
     )
     huecos = huecos_disponibles(
-        horizon_weeks, max_visits_day, start_date, working_days, cupo_viernes
+        horizon_weeks,
+        max_visits_day,
+        start_date,
+        working_days,
+        cupo_viernes,
+        periodos_viernes,
     )
     grupos = {}
     for registro in registros:

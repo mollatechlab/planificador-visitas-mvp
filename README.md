@@ -38,9 +38,9 @@ En la barra lateral:
 - Matriz orientativa editable (`actual × potencial`, en semanas).
 - Horizonte, máximo de visitas por día, agrupar por ruta, fecha de inicio y días laborables.
 - Redondeo de las visitas recomendadas: `Hacia arriba` (el cálculo de siempre y el valor por defecto) o `Al más cercano`.
-- Visitas del viernes: entre 0 y el máximo del día. Si no se toca, es la mitad del máximo redondeando hacia abajo (con 8, `Viernes: 4 visitas/día`).
+- Viernes por temporada, en una tabla editable: nombre, inicio y fin (día/mes, se repiten cada año) y visitas del viernes. Por defecto, invierno (1/10–31/3) va a 0 y verano (1/4–30/9) a la mitad del máximo, hacia abajo.
 
-Al generar el plan se llama al motor en modo matriz, con la matriz editada, la estrategia, el redondeo elegido, el cupo de viernes de la barra y las visitas manuales. Cada comercial tiene su propia agenda.
+Al generar el plan se llama al motor en modo matriz, con la matriz editada, la estrategia, el redondeo elegido, el viernes de cada fecha según la temporada y las visitas manuales. Cada comercial tiene su propia agenda.
 
 El bloque **Cuadre por comercial** resume, por comercial y en total, clientes y visitas objetivo frente a lo planificado, si cuadra (`Sí` / `No`), los huecos, el saldo, el porcentaje de carga y el estado (`Tiempo ocioso`, `Ajustado` o `Sobreesfuerzo`). Si alguien no cuadra, una tabla indica qué falta: comercial, cliente, actual, potencial y las visitas objetivo, planificadas y faltantes. Un cliente con turno `Siguiente` no es objetivo: no cuenta en la demanda ni sale en qué falta.
 
@@ -48,7 +48,7 @@ Se mantienen la agenda, el mapa del día (no falla si falta la ruta, y localiza 
 
 ## Panel de cuadre
 
-Encima de generar el plan hay un saldo en vivo por comercial. Es huecos del horizonte menos visitas a realizar: positivo son huecos libres, negativo son visitas por encima del cupo. El cero queda ajustado. Cada comercial se ve como una métrica; el delta es ese saldo y sale en rojo cuando hay sobrecarga. Debajo va la misma cifra en tabla, con el total. Cambia al tocar un parámetro, la matriz, el redondeo, el viernes o la tabla de clientes, sin esperar a generar la agenda. Mira el maestro entero, aunque el desplegable de comercial enseñe solo uno.
+Encima de generar el plan hay un saldo en vivo por comercial. Es huecos del horizonte menos visitas a realizar: positivo son huecos libres, negativo son visitas por encima del cupo. El cero queda ajustado. Cada comercial se ve como una métrica; el delta es ese saldo y sale en rojo cuando hay sobrecarga. Debajo va la misma cifra en tabla, con el total. Cambia al tocar un parámetro, la matriz, el redondeo, las temporadas del viernes o la tabla de clientes, sin esperar a generar la agenda. Mira el maestro entero, aunque el desplegable de comercial enseñe solo uno.
 
 Si alguien queda por encima del cupo, el panel ofrece propuestas. No se aplican solas: cada una enseña los clientes afectados y los botones Aceptar y Descartar.
 
@@ -88,7 +88,7 @@ Un plan que empieza exactamente un horizonte de semanas más tarde avanza esa ve
 
 El modo legado (`freq_map` por `A`/`B`/`C`/`P`, la llamada antigua) no usa este reparto y mantiene el redondeo hacia arriba, incluido el mínimo de una visita. La pantalla trabaja siempre en modo matriz.
 
-Los viernes el cupo del día, si no se indica otro, es la mitad del máximo, redondeando hacia abajo (8 → 4, 7 → 3). En la pantalla se puede fijar cualquier entero entre 0 y el máximo. Si se deja en esa mitad y luego cambia el máximo, el viernes se vuelve a calcular. Si se fija otro número, se conserva y se recorta cuando el máximo baja por debajo. Un valor fuera de ese intervalo, si llega al motor, se recorta igual.
+Los viernes dependen de la temporada, y la temporada se repite cada año. Por defecto el invierno (1 de octubre a 31 de marzo, cruza el cambio de año) no tiene visitas el viernes, y el verano (1 de abril a 30 de septiembre) usa la mitad del máximo, redondeando hacia abajo (8 → 4, 7 → 3). Con un plan de 12 semanas que empieza el 19 de diciembre de 2026 todo el horizonte es invierno, así que el cupo de cada comercial es 8 × 4 × 12 = 384, no 432. La tabla de la barra deja cambiar fechas, cupo, y añadir o quitar periodos. El verano sigue a la mitad cuando cambia el máximo, mientras no se haya escrito otro número; el invierno se queda en 0 por el mismo motivo. Un número escrito a mano se conserva y se recorta a 0..máximo. Un viernes que no cae en ningún periodo usa la mitad del máximo. Si dos periodos se pisan, se avisa y cuenta el de más arriba. Una fecha que no es un día/mes válido deja ese periodo fuera. Sin periodos, el motor mantiene el viernes a la mitad: es la llamada antigua.
 
 `validar_filas` señala los P sin potencial y los códigos o nombres comerciales duplicados, sin modificar la tabla. `cuadrar_cobertura` resume, por comercial y en total, si el plan cubre el objetivo y cómo queda la carga: tiempo ocioso, ajustado o sobreesfuerzo. Las visitas demandadas son las que hay que hacer de verdad (`visitas_a_realizar`), así que el turno Siguiente y el 0 manual no generan sobreesfuerzo.
 

@@ -19,7 +19,6 @@ from interfaz import (
     cargar_maestro_inicial,
     columnas_orden_dia,
     configuracion_columnas,
-    cupo_viernes_efectivo,
     exportar_maestro_csv,
     exportar_maestro_excel,
     exportar_plan_excel,
@@ -31,12 +30,16 @@ from interfaz import (
     matriz_a_tabla,
     opciones_comercial,
     orden_columnas,
+    periodos_a_tabla,
+    periodos_iguales,
+    periodos_viernes_defecto,
     planificar,
     ruta_csv_defecto,
+    sincronizar_periodos_viernes,
     tabla_a_matriz,
+    tabla_a_periodos,
     tabla_balance,
     tabla_preview,
-    texto_cupo_viernes,
     vista_editor,
 )
 from planificador import TURNO_SIGUIENTE
@@ -230,7 +233,34 @@ def _clave_ui(texto):
     return "-".join(partes) or "x"
 
 
-def _mostrar_panel_cuadre(horizonte, max_visitas, cupo_viernes, fecha_inicio, dias, estrategia, redondeo):
+def _config_periodos(max_visitas):
+    referencia = st.column_config.TextColumn("Id", disabled=True)
+    referencia["hidden"] = True
+    return {
+        "nombre": st.column_config.TextColumn("Nombre", width="small"),
+        "inicio": st.column_config.TextColumn(
+            "Inicio (día/mes)",
+            help="Día y mes, por ejemplo 1/10. El periodo se repite cada año.",
+            width="small",
+        ),
+        "fin": st.column_config.TextColumn(
+            "Fin (día/mes)",
+            help="Día y mes, por ejemplo 31/3. Puede cruzar el cambio de año.",
+            width="small",
+        ),
+        "visitas": st.column_config.NumberColumn(
+            "Visitas del viernes",
+            min_value=0,
+            max_value=int(max_visitas),
+            step=1,
+            help="Cupo de los viernes de este periodo. 0 es un viernes sin visitas.",
+            width="small",
+        ),
+        "_id": referencia,
+    }
+
+
+def _mostrar_panel_cuadre(horizonte, max_visitas, periodos, fecha_inicio, dias, estrategia, redondeo):
     panel = calcular_panel(
         st.session_state.clientes,
         horizonte=horizonte,
@@ -239,8 +269,8 @@ def _mostrar_panel_cuadre(horizonte, max_visitas, cupo_viernes, fecha_inicio, di
         dias=dias,
         matriz=st.session_state.matriz_frecuencias,
         estrategia=estrategia,
-        cupo_viernes=int(cupo_viernes),
         redondeo=redondeo,
+        periodos_viernes=periodos,
     )
     st.subheader("Panel de cuadre")
     st.caption(
@@ -439,29 +469,38 @@ max_visitas = st.sidebar.slider(
     value=8,
     key="max_visitas",
 )
-calculado_viernes = cupo_viernes_efectivo(
+if "periodos_viernes" not in st.session_state:
+    st.session_state.periodos_viernes = periodos_viernes_defecto(max_visitas)
+else:
+    sincronizados = sincronizar_periodos_viernes(st.session_state.periodos_viernes, max_visitas)
+    if not periodos_iguales(sincronizados, st.session_state.periodos_viernes):
+        st.session_state.periodos_viernes = sincronizados
+        st.session_state.pop("editor_periodos", None)
+tabla_periodos = periodos_a_tabla(st.session_state.periodos_viernes)
+periodos_editados = st.sidebar.data_editor(
+    tabla_periodos,
+    key="editor_periodos",
+    num_rows="dynamic",
+    hide_index=True,
+    column_config=_config_periodos(max_visitas),
+    column_order=["nombre", "inicio", "fin", "visitas", "_id"],
+)
+periodos_viernes, avisos_periodos = tabla_a_periodos(
+    periodos_editados,
+    st.session_state.periodos_viernes,
     max_visitas,
-    st.session_state.get("cupo_viernes"),
-    st.session_state.get("_max_para_viernes"),
 )
-if st.session_state.get("cupo_viernes") != int(calculado_viernes):
-    st.session_state["cupo_viernes"] = int(calculado_viernes)
-st.session_state["_max_para_viernes"] = int(max_visitas)
-cupo_viernes = st.sidebar.number_input(
-    "Visitas del viernes",
-    min_value=0,
-    max_value=int(max_visitas),
-    step=1,
-    key="cupo_viernes",
-    help=(
-        "Entre 0 y el máximo del día. "
-        "Si lo dejas en la mitad del máximo, al cambiar el máximo se vuelve a calcular. "
-        "Si lo fijas en otro número, se conserva y se recorta si el máximo baja."
-    ),
-)
+if not periodos_iguales(periodos_viernes, st.session_state.periodos_viernes):
+    st.session_state.periodos_viernes = periodos_viernes
+    st.session_state.pop("editor_periodos", None)
+    st.rerun()
+for aviso in avisos_periodos:
+    st.sidebar.error(aviso)
 st.sidebar.caption(
-    texto_cupo_viernes(max_visitas, int(cupo_viernes))
-    + ". Por defecto es la mitad del máximo, redondeando hacia abajo."
+    "Invierno (1/10–31/3): 0 visitas el viernes. "
+    "Verano (1/4–30/9): la mitad del máximo, hacia abajo. "
+    "Se repiten cada año. Un viernes fuera de todo periodo usa esa mitad. "
+    "Si dos periodos se pisan, cuenta el de más arriba."
 )
 agrupar_ruta = st.sidebar.checkbox(
     "Agrupar preferentemente por Ruta el mismo día",
@@ -601,7 +640,7 @@ col_excel.download_button(
 _mostrar_panel_cuadre(
     horizonte,
     max_visitas,
-    cupo_viernes,
+    st.session_state.periodos_viernes,
     fecha_inicio,
     dias,
     estrategia,
@@ -622,8 +661,8 @@ if st.button("🚀 Generar Plan de Visitas", type="primary", key="generar"):
             dias=dias,
             matriz=st.session_state.matriz_frecuencias,
             estrategia=estrategia,
-            cupo_viernes=int(cupo_viernes),
             redondeo=redondeo,
+            periodos_viernes=st.session_state.periodos_viernes,
         )
         st.session_state.resultado = resultado
         st.session_state.plan_generated = True
