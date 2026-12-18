@@ -12,6 +12,16 @@ Demo Streamlit para armar el plan de visitas comerciales a partir de la segmenta
 
 Obtendrás una URL pública tipo `https://tuusuario-planificador-visitas-mvp.streamlit.app` que puedes enlazar desde mollatechlab.com.
 
+Al volver a desplegar (un push a `main`), Community Cloud sustituye los ficheros pero el proceso de Python que ya servía la app sigue en marcha. Los módulos locales (`planificador`, `interfaz` y cualquier otro `.py` del proyecto) se quedan en `sys.modules` con el código anterior. `app.py` sí se ejecuta otra vez, desde el fichero nuevo, y `from interfaz import (...)` pide nombres que esa copia vieja no tiene. Ese es el `ImportError` de después de los PR #4 y #5. **Reboot app** lo corregía porque arranca un proceso limpio, que lee los ficheros ya actualizados.
+
+`app.py` lo evita antes de importar esos módulos. Cuando carga uno, guarda una huella: fecha de modificación y tamaño del `.py`, más el SHA-256 del contenido. En cada ejecución del script compara esa huella con el disco:
+
+- Si la fecha y el tamaño coinciden, no lee el fichero ni recarga. Cada vez que la pantalla se vuelve a ejecutar sigue con el módulo ya importado: no pierde rendimiento y no invalida `st.cache`.
+- Si la fecha o el tamaño cambian y el SHA-256 es el mismo, solo actualiza la huella.
+- Si no hay huella (el proceso todavía lleva los módulos de antes de este control) o el contenido cambió, recarga con `importlib.reload`. El orden es el de las dependencias: primero `planificador`, después `interfaz`, y luego quien dependa de ellos. Si cambia `planificador`, `interfaz` se recarga también, para volver a enlazar lo que importa de él.
+
+No hace falta pulsar **Reboot app** por este `ImportError`. La comprobación no interviene en la contraseña de acceso.
+
 ## Ejecución local
 
 ```bash
@@ -100,3 +110,5 @@ pytest
 ```
 
 `tests/ejemplos/clientes_ejemplo.csv` son datos ficticios (clientes marcados `EJEMPLO`). No son clientes reales. Las pruebas de la interfaz usan solo ese tipo de datos.
+
+`tests/test_recarga_modulos.py` simula un despliegue con el proceso todavía en marcha: mete en `sys.modules` una versión vieja de un módulo local, sin los nombres que importa `app.py`, ejecuta el control y comprueba que esos nombres ya se pueden importar. Si lee un maestro, es el de `EJEMPLO`.
