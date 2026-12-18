@@ -11,14 +11,21 @@ Segmentación en dos ejes:
 - `potencial`: A, B o C (a qué tipo podría llegar), o vacío si falta.
 
 `generar_plan` sigue aceptando la llamada de `app.py` (`freq_map` por
-A/B/C/P). Con esa llamada se mantienen las frecuencias y la prioridad
-anteriores. El cupo del viernes a la mitad se aplica siempre, porque el
+A/B/C/P). Con esa llamada se mantienen las frecuencias, la prioridad y
+el redondeo hacia arriba anteriores, también cuando la frecuencia supera
+el horizonte. El cupo del viernes a la mitad se aplica siempre, porque el
 reparto es el mismo. El modelo de matriz se activa con columnas
 `actual`/`potencial`, con códigos con prima (`CA'`, `AC'`…) o pidiendo
 `modelo="matriz"`.
+
+En ese modelo, si la frecuencia es mayor que el horizonte el cliente no
+entra en todos los planes. `le_toca_turno` reparte el grupo de forma
+estable: entra una fracción cercana a horizonte/frecuencia y el resto
+queda para el siguiente plan, con 0 visitas recomendadas.
 """
 
 from datetime import date, datetime, timedelta
+import hashlib
 import math
 
 import numpy as np
@@ -36,11 +43,19 @@ MATRIZ_FRECUENCIAS = {
     ("P", "B"): 5,
     ("B", "B"): 6,
     ("A", "B"): 6,
-    ("C", "C"): 10,
-    ("B", "C"): 10,
-    ("P", "C"): 12,
-    ("A", "C"): 12,
+    # CC' y BC' a 14 semanas; PC' y AC' a 16. El resto no cambia.
+    ("C", "C"): 14,
+    ("B", "C"): 14,
+    ("P", "C"): 16,
+    ("A", "C"): 16,
 }
+
+# Textos cortos de la columna Turno. Vacío: la frecuencia cabe en el horizonte.
+TURNO_ESTE = "Este"
+TURNO_SIGUIENTE = "Siguiente"
+
+# Lunes de referencia para numerar las semanas de calendario del turno.
+_EPOCH_TURNOS = date(2000, 1, 3)
 
 # Menor número = se planifica antes. Los empates se deshacen por ruta y nombre.
 PRIORIDAD_CRECER = {
@@ -333,6 +348,107 @@ def _visitas_recomendadas(horizon_weeks, freq):
     return int(math.ceil(float(horizon_weeks) / float(freq)))
 
 
+def _frecuencia_valida(freq):
+    if isinstance(freq, bool) or freq is None:
+        return False
+    try:
+        if pd.isna(freq):
+            return False
+        return float(freq) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _supera_horizonte(freq, horizonte):
+    """True si la frecuencia, en semanas, es mayor que el horizonte del plan."""
+    if not _frecuencia_valida(freq):
+        return False
+    try:
+        return float(freq) > float(horizonte)
+    except (TypeError, ValueError):
+        return False
+
+
+def semana_de_inicio(start_date):
+    """Semana de calendario (lunes a domingo) de la fecha de inicio del plan.
+
+    El índice 0 es la semana del lunes 3 de enero de 2000. Dos fechas de la
+    misma semana comparten turno; un plan que empieza justo un horizonte
+    de semanas más tarde avanza este índice en ese horizonte.
+    """
+    fecha = _fecha_inicio(start_date)
+    return (fecha - _EPOCH_TURNOS).days // 7
+
+
+def entra_en_ciclo(fase, semana, ciclo, horizonte):
+    """True si la fase cae dentro de la ventana de `horizonte` semanas.
+
+    La fase es la semana del ciclo en la que tocaría visitar al cliente.
+    Entra si la distancia desde `semana` hasta esa fase, módulo `ciclo`,
+    es menor que el horizonte. Si el ciclo cabe en el horizonte, entra siempre.
+    """
+    ciclo_n = int(ciclo)
+    horizonte_n = int(horizonte)
+    if ciclo_n <= 0 or horizonte_n <= 0:
+        return False
+    if ciclo_n <= horizonte_n:
+        return True
+    return (int(fase) - int(semana)) % ciclo_n < horizonte_n
+
+
+def _fase_en_ciclo(identificador, ciclo):
+    """Fase estable en `[0, ciclo)`. SHA-256, no `hash()`: no depende del proceso."""
+    texto = "" if identificador is None else str(identificador)
+    digest = hashlib.sha256(texto.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % int(ciclo)
+
+
+def clave_de_turno(codigo, nombre, indice):
+    """Identificador del turno: el código, si no el nombre, si no la fila.
+
+    El mismo código (aunque el nombre difiera) comparte turno. Un código
+    vacío no agrupa a los clientes: se usa el nombre y, en último caso, el
+    índice de la fila en la tabla cargada.
+    """
+    codigo_n = _norm_codigo(codigo)
+    if codigo_n:
+        return f"codigo:{codigo_n}"
+    nombre_n = _norm_nombre(nombre)
+    if nombre_n:
+        return f"nombre:{nombre_n}"
+    return f"fila:{indice}"
+
+
+def le_toca_turno(identificador, frecuencia, horizonte, start_date=None):
+    """True si el cliente entra en este horizonte.
+
+    Con frecuencia menor o igual al horizonte entra siempre: es la regla
+    anterior. Si la frecuencia es mayor, entra solo cuando su fase del
+    ciclo cae dentro de las semanas que abre la fecha de inicio. La
+    proporción de fases que entran es horizonte/frecuencia.
+    """
+    if not _supera_horizonte(frecuencia, horizonte):
+        return _frecuencia_valida(frecuencia)
+    ciclo = int(math.ceil(float(frecuencia)))
+    horizonte_n = int(math.floor(float(horizonte)))
+    fase = _fase_en_ciclo(identificador, ciclo)
+    return entra_en_ciclo(fase, semana_de_inicio(start_date), ciclo, horizonte_n)
+
+
+def _recomendacion_y_turno(horizon_weeks, freq, identificador, start_date, aplicar_turnos):
+    """Visitas recomendadas y texto de turno.
+
+    El modo legado no reparte por turnos. En la matriz, quien no entra
+    queda a 0 y con el texto «Siguiente».
+    """
+    recomendada = _visitas_recomendadas(horizon_weeks, freq)
+    if not aplicar_turnos or not _supera_horizonte(freq, horizon_weeks):
+        return recomendada, ""
+    if le_toca_turno(identificador, freq, horizon_weeks, start_date):
+        return recomendada, TURNO_ESTE
+    return 0, TURNO_SIGUIENTE
+
+
 def preparar_clientes(
     df,
     horizon_weeks,
@@ -342,14 +458,18 @@ def preparar_clientes(
     estrategia="crecer",
     prioridades=None,
     modelo=None,
+    start_date=None,
 ):
     """Copia segmentada con frecuencia, visitas recomendadas y visitas a realizar.
 
     En modo matriz, `visitas_recomendadas` solo se calcula con `(actual,
-    potencial)` completo. Un número en `visitas_manual` o `visitas_objetivo`
-    (0 incluido) sustituye a la recomendada; si está vacío, se usa la
-    recomendada. En modo legado (la llamada de `app.py`) la frecuencia sale
-    de `freq_map` por `tipo`, también para los P.
+    potencial)` completo. Si la frecuencia supera el horizonte, solo recomienda
+    visita a quien le toca turno en `start_date`; el resto queda a 0
+    (`turno` «Siguiente») y no entra en la demanda. Un número en
+    `visitas_manual` o `visitas_objetivo` (0 incluido) sustituye a la
+    recomendada; si está vacío, se usa la recomendada. En modo legado (la
+    llamada de `app.py`) la frecuencia sale de `freq_map` por `tipo`,
+    también para los P, y no se aplica el reparto por turnos.
     """
     legado = _modo_legado(df, freq_map, matriz_frecuencias, modelo)
     out = segmentar_clientes(df)
@@ -361,7 +481,8 @@ def preparar_clientes(
     recomendadas = []
     realizar = []
     rangos = []
-    for _, row in out.iterrows():
+    turnos = []
+    for indice, row in out.iterrows():
         freq = np.nan
         rango = 99
         if legado:
@@ -374,17 +495,27 @@ def preparar_clientes(
             if par in matriz and not row["dato_incompleto"]:
                 freq = matriz[par]
                 rango = prioridades_map.get(par, 99)
-        recomendada = _visitas_recomendadas(horizon_weeks, freq)
+        codigo = row["codigo"] if "codigo" in row.index else None
+        nombre = row["nombre_comercial"] if "nombre_comercial" in row.index else None
+        recomendada, turno = _recomendacion_y_turno(
+            horizon_weeks,
+            freq,
+            clave_de_turno(codigo, nombre, indice),
+            start_date,
+            aplicar_turnos=not legado,
+        )
         manual = _visita_manual(row)
         frecuencias.append(freq)
         recomendadas.append(recomendada)
         realizar.append(recomendada if manual is None else manual)
         rangos.append(rango)
+        turnos.append(turno)
 
     out["freq_semanas"] = frecuencias
     out["visitas_recomendadas"] = recomendadas
     out["visitas_a_realizar"] = realizar
     out["prioridad"] = rangos
+    out["turno"] = turnos
     return out
 
 
@@ -640,6 +771,7 @@ def generar_plan(
             estrategia=estrategia,
             prioridades=prioridades,
             modelo=modelo,
+            start_date=start_date,
         )
     )
     if "visitable" in preparados.columns:
@@ -783,8 +915,10 @@ def cuadrar_cobertura(
     Cada comercial tiene su propia agenda: los huecos del horizonte (viernes
     a la mitad) se le cuentan enteros, y el resumen suma esas agendas. `cuadra`
     es verdadero solo si cada cliente objetivo tiene todas sus visitas y no
-    sobra ninguna. Si no cuadra, `faltantes` detalla el cliente y las visitas
-    que le faltan. El estado de carga compara huecos con visitas demandadas:
+    sobra ninguna. Quien tiene 0 visitas a realizar (no le toca turno, o lo
+    dejó a 0 a mano) no es objetivo y no sale en `faltantes`. Si no cuadra,
+    `faltantes` detalla el cliente y las visitas que le faltan. El estado de
+    carga compara huecos con visitas demandadas:
     «Tiempo ocioso», «Ajustado» o «Sobreesfuerzo».
     """
     if working_days is None:
@@ -798,6 +932,7 @@ def cuadrar_cobertura(
             estrategia=estrategia,
             prioridades=prioridades,
             modelo=modelo,
+            start_date=start_date,
         )
     )
     enriquecido["_comercial"] = [_comercial_de(row) for _, row in enriquecido.iterrows()]

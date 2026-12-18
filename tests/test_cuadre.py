@@ -20,6 +20,9 @@ def _params(**extra):
         start_date=INICIO,
         working_days=DIAS,
         modelo="matriz",
+        # Frecuencia 1: estos tests miden cupo y cuadre con un horizonte de
+        # 1 semana, no el reparto por turnos (AA' por defecto es cada 4).
+        matriz_frecuencias={("A", "A"): 1},
     )
     params.update(extra)
     return params

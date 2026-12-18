@@ -68,11 +68,13 @@ def test_smoke_con_maestro_de_ejemplo_genera_el_cuadre(monkeypatch):
     assert set(editor["actual"]) <= {"", "A", "B", "C", "P"}
     assert "segmento" in editor.columns
     assert "visitas_recomendadas" in editor.columns
+    assert "turno" in editor.columns
     assert "visitas_manual" in editor.columns
     assert "avisos" in editor.columns
 
     textos = " ".join(elemento.value for elemento in at.caption)
     assert "Viernes: 4 visitas/día" in textos
+    assert "siguiente plan" in textos.casefold()
 
     filas_antes = len(at.session_state["clientes"])
     at.slider(key="horizonte").set_value(10).run()

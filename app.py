@@ -32,6 +32,7 @@ from interfaz import (
     texto_cupo_viernes,
     vista_editor,
 )
+from planificador import TURNO_SIGUIENTE
 
 st.set_page_config(page_title="Planificador de Visitas MVP", layout="wide")
 
@@ -144,7 +145,8 @@ def _mostrar_plan(resultado, comercial, fecha):
     st.subheader("Cuadre por comercial")
     st.caption(
         "Cada comercial tiene su propia agenda y su propio cupo, viernes incluido. "
-        "Cuadra cuando cada cliente objetivo tiene todas sus visitas."
+        "Cuadra cuando cada cliente objetivo tiene todas sus visitas. "
+        "Quien sale con turno Siguiente no es objetivo y no aparece en qué falta."
     )
     st.dataframe(resumen, hide_index=True, width="stretch")
 
@@ -276,6 +278,10 @@ horizonte = st.sidebar.slider(
     max_value=26,
     value=12,
     key="horizonte",
+    help=(
+        "Si una frecuencia es mayor que este horizonte, solo entra la parte "
+        "de clientes a la que le toca turno. El resto queda para el siguiente plan."
+    ),
 )
 max_visitas = st.sidebar.slider(
     "Máximo de visitas por día",
@@ -349,8 +355,23 @@ st.caption(
     "Actual y potencial son editables; el segmento (por ejemplo CA') es solo lectura. "
     "Los avisos se ven en la fila y se corrigen aquí mismo. "
     "Visitas recomendadas se recalculan con la matriz y el horizonte; "
-    "visitas manual en blanco usa esa cifra, y 0 deja al cliente sin visitas."
+    "visitas manual en blanco usa esa cifra, y 0 deja al cliente sin visitas. "
+    "Si la frecuencia supera el horizonte, la columna Turno marca «Siguiente»: "
+    "ese cliente queda para el siguiente plan y recomienda 0 visitas."
 )
+firma_calculo = (
+    int(horizonte),
+    fecha_inicio.isoformat(),
+    tuple(
+        sorted(
+            (actual, potencial, int(semanas))
+            for (actual, potencial), semanas in st.session_state.matriz_frecuencias.items()
+        )
+    ),
+)
+if st.session_state.get("firma_calculo") != firma_calculo:
+    st.session_state.firma_calculo = firma_calculo
+    st.session_state.pop("editor_clientes", None)
 if comercial_sel != "Todos":
     st.caption(
         f"Mostrando los clientes de {comercial_sel}. "
@@ -362,7 +383,14 @@ vista = vista_editor(
     horizonte,
     st.session_state.matriz_frecuencias,
     comercial_sel,
+    fecha_inicio,
 )
+n_siguiente = int((vista["turno"] == TURNO_SIGUIENTE).sum()) if "turno" in vista.columns else 0
+if n_siguiente:
+    st.caption(
+        f"{n_siguiente} clientes quedan para el siguiente plan "
+        "(0 visitas recomendadas). Una cifra en visitas manual sigue mandando."
+    )
 editado = st.data_editor(
     vista,
     key="editor_clientes",

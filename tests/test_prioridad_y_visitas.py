@@ -107,14 +107,20 @@ def test_estrategia_desconocida():
 
 def test_crecer_adelanta_captacion_y_defender_a_adelanta_aa():
     df = _cartera()
-    # Un solo lunes: gana el primero del grupo de cabeza.
-    assert _nombres(_plan(df, estrategia="crecer", max_visits_day=1)) == {"EJEMPLO CA"}
-    assert _nombres(_plan(df, estrategia="crecer", max_visits_day=2)) == {
+    # Frecuencia 1: cabe en el horizonte de 1 semana y no activa el turno.
+    # Aquí solo se comprueba el orden de prioridad, con un lunes y un hueco.
+    matriz = {par: 1 for par in PARES}
+    assert _nombres(_plan(df, estrategia="crecer", max_visits_day=1, matriz_frecuencias=matriz)) == {
+        "EJEMPLO CA"
+    }
+    assert _nombres(_plan(df, estrategia="crecer", max_visits_day=2, matriz_frecuencias=matriz)) == {
         "EJEMPLO CA",
         "EJEMPLO PA",
     }
-    assert _nombres(_plan(df, estrategia="defender_a", max_visits_day=1)) == {"EJEMPLO AA"}
-    assert _nombres(_plan(df, estrategia="defender_a", max_visits_day=3)) == {
+    assert _nombres(_plan(df, estrategia="defender_a", max_visits_day=1, matriz_frecuencias=matriz)) == {
+        "EJEMPLO AA"
+    }
+    assert _nombres(_plan(df, estrategia="defender_a", max_visits_day=3, matriz_frecuencias=matriz)) == {
         "EJEMPLO AA",
         "EJEMPLO CA",
         "EJEMPLO PA",
@@ -123,7 +129,8 @@ def test_crecer_adelanta_captacion_y_defender_a_adelanta_aa():
 
 def test_mapa_de_prioridad_personalizado():
     df = _cartera()
-    agenda = _plan(df, prioridades={("A", "C"): 1})
+    # Misma razón: con horizonte de 1 semana la frecuencia tiene que caber.
+    agenda = _plan(df, prioridades={("A", "C"): 1}, matriz_frecuencias={par: 1 for par in PARES})
     assert _nombres(agenda) == {"EJEMPLO AC"}
 
 
@@ -134,10 +141,14 @@ def test_ca_y_ac_no_comparten_frecuencia():
             ejemplo(nombre_comercial="EJEMPLO Mantener AC", tipo="AC'", codigo="COD-EJEMPLO-AC"),
         ]
     )
-    preparados = preparar_clientes(df, 12, modelo="matriz")
+    preparados = preparar_clientes(df, 12, modelo="matriz", start_date=INICIO)
+    por_freq = dict(zip(preparados["nombre_comercial"], preparados["freq_semanas"]))
     por_nombre = dict(zip(preparados["nombre_comercial"], preparados["visitas_recomendadas"]))
-    # CA' cada 2 semanas -> 6 visitas; AC' cada 12 -> 1. Horizonte de 12 semanas.
-    assert por_nombre == {"EJEMPLO Crecer CA": 6, "EJEMPLO Mantener AC": 1}
+    # CA' cada 2 semanas -> 6 visitas. AC' cada 16: en 12 semanas entra solo
+    # si le toca turno (1) o queda para el siguiente (0).
+    assert por_freq == {"EJEMPLO Crecer CA": 2, "EJEMPLO Mantener AC": 16}
+    assert por_nombre["EJEMPLO Crecer CA"] == 6
+    assert por_nombre["EJEMPLO Mantener AC"] in (0, 1)
 
     agenda = _plan(
         df,
@@ -145,8 +156,9 @@ def test_ca_y_ac_no_comparten_frecuencia():
         max_visits_day=8,
         working_days=["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"],
     )
-    conteo = agenda.groupby("Cliente").size().to_dict()
-    assert conteo == {"EJEMPLO Crecer CA": 6, "EJEMPLO Mantener AC": 1}
+    conteo = agenda.groupby("Cliente").size().to_dict() if agenda is not None and not agenda.empty else {}
+    assert conteo.get("EJEMPLO Crecer CA", 0) == 6
+    assert conteo.get("EJEMPLO Mantener AC", 0) == por_nombre["EJEMPLO Mantener AC"]
 
 
 def test_la_matriz_se_puede_sustituir():

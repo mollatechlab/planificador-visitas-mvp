@@ -28,7 +28,7 @@ streamlit run app.py
    - **Potencial**: vacío, `A`, `B` o `C`.
    El código combinado (por ejemplo `CA'`) se muestra en solo lectura. La ayuda de cada columna es la de `AYUDA_COLUMNAS`.
 4. Cada fila enseña los avisos de validación (código duplicado, nombre comercial duplicado y `P` sin potencial) para corregirlos en el sitio.
-5. **Visitas recomendadas** se recalcula con la matriz y el horizonte y no se edita. **Visitas manual** sustituye esa cifra; vacío la deja, y `0` significa que ese cliente no quiere visitas.
+5. **Visitas recomendadas** se recalcula con la matriz, el horizonte y la fecha de inicio, y no se edita. **Turno** (solo lectura) aparece cuando la frecuencia es mayor que el horizonte: `Este` entra en este plan y `Siguiente` queda para el siguiente, con 0 visitas recomendadas. **Visitas manual** sustituye esa cifra, también en ese caso; vacío la deja, y `0` significa que ese cliente no quiere visitas.
 6. El maestro editado se descarga en CSV y en Excel para volver a subirlo más adelante.
 
 En la barra lateral:
@@ -40,7 +40,7 @@ En la barra lateral:
 
 Al generar el plan se llama al motor en modo matriz, con la matriz editada, la estrategia, el cupo reducido del viernes y las visitas manuales. Cada comercial tiene su propia agenda.
 
-El bloque **Cuadre por comercial** resume, por comercial y en total, clientes y visitas objetivo frente a lo planificado, si cuadra (`Sí` / `No`), los huecos, el saldo, el porcentaje de carga y el estado (`Tiempo ocioso`, `Ajustado` o `Sobreesfuerzo`). Si alguien no cuadra, una tabla indica qué falta: comercial, cliente, actual, potencial y las visitas objetivo, planificadas y faltantes.
+El bloque **Cuadre por comercial** resume, por comercial y en total, clientes y visitas objetivo frente a lo planificado, si cuadra (`Sí` / `No`), los huecos, el saldo, el porcentaje de carga y el estado (`Tiempo ocioso`, `Ajustado` o `Sobreesfuerzo`). Si alguien no cuadra, una tabla indica qué falta: comercial, cliente, actual, potencial y las visitas objetivo, planificadas y faltantes. Un cliente con turno `Siguiente` no es objetivo: no cuenta en la demanda ni sale en qué falta.
 
 Se mantienen la agenda, el mapa del día (no falla si falta la ruta, y localiza la localidad aunque lleve tildes) y la descarga del plan en Excel, con las hojas `Agenda`, `Cuadre` y `Faltantes`.
 
@@ -61,13 +61,23 @@ El motor (`planificador.py`) separa dos ejes:
 
 Si la tabla ya trae `actual` y `potencial`, se normalizan (mayúsculas, sin espacios ni comillas). Si no, se reconstruyen desde `tipo` y, cuando existen, desde `tipo_prima` y `tipo_cliente`. `CA'` es actual C y potencial A; `AC'` es al revés. Se aceptan `'`, `´`, `’`, espacios y minúsculas. `A`, `B` o `C` sin prima se leen con potencial igual al actual. `P` sin prima queda con potencial vacío y como dato incompleto: no se inventa.
 
-La matriz orientativa `(actual, potencial) → semanas` se puede sustituir desde la pantalla o por parámetro. La prioridad por defecto es `crecer` (captar y hacer crecer antes que defender). `defender_a` adelanta a los `AA'`.
+La matriz orientativa `(actual, potencial) → semanas` se puede sustituir desde la pantalla o por parámetro. Por defecto, `CC'` y `BC'` van cada 14 semanas, y `PC'` y `AC'` cada 16. El resto de parejas no cambia (`CA'` 2, `PA'` y `BA'` 3, `AA'` y `CB'` 4, `PB'` 5, `BB'` y `AB'` 6). La prioridad por defecto es `crecer` (captar y hacer crecer antes que defender). `defender_a` adelanta a los `AA'`.
 
-`visitas_recomendadas` es el redondeo hacia arriba de horizonte / frecuencia. Si `visitas_manual` o `visitas_objetivo` trae un número ≥ 0 (el 0 incluido), esa cifra sustituye a la recomendada.
+`visitas_recomendadas` es el redondeo hacia arriba de horizonte / frecuencia cuando la frecuencia cabe en el horizonte. Si `visitas_manual` o `visitas_objetivo` trae un número ≥ 0 (el 0 incluido), esa cifra sustituye a la recomendada.
+
+## Reparto por turnos
+
+Si la frecuencia es mayor que el horizonte (por ejemplo `AC'` a 16 semanas en un plan de 12), el cliente no entra en todos los planes. Solo entra cuando le toca turno. Si entra, la recomendación sigue siendo el redondeo hacia arriba (con esa frecuencia, 1 visita). Si no entra, recomienda 0, la columna Turno dice `Siguiente` y no cuenta como demanda ni como faltante en el cuadre. Una cifra manual sigue mandando, también el 0.
+
+El turno es determinista: la misma tabla y la misma fecha de inicio dan el mismo resultado. Cada cliente tiene una fase fija en su ciclo de frecuencia semanas, sacada de un SHA-256 del código (si no hay código, del nombre; si tampoco, del índice de la fila). No se usa `hash()` de Python, porque cambia entre procesos. Entra en el plan si la distancia desde la semana de la fecha de inicio hasta esa fase, módulo la frecuencia, es menor que el horizonte. La semana es de calendario, de lunes a domingo, numerada desde el lunes 3 de enero de 2000. Así, la proporción de clientes que entra se acerca a horizonte/frecuencia (12/16 es un 75 %).
+
+Un plan que empieza exactamente un horizonte de semanas más tarde avanza esa ventana. Con frecuencia 16 y horizonte 12, quien queda fuera ahora entra en el siguiente. Con una frecuencia mayor que dos horizontes, parte de ese resto espera un plan más: si no, se visitaría más a menudo de lo que marca la frecuencia.
+
+El modo legado (`freq_map` por `A`/`B`/`C`/`P`, la llamada antigua) no usa este reparto y mantiene el redondeo hacia arriba, incluido el mínimo de una visita. La pantalla trabaja siempre en modo matriz.
 
 Los viernes el cupo del día es la mitad del máximo, redondeando hacia abajo (8 → 4, 7 → 3).
 
-`validar_filas` señala los P sin potencial y los códigos o nombres comerciales duplicados, sin modificar la tabla. `cuadrar_cobertura` resume, por comercial y en total, si el plan cubre el objetivo y cómo queda la carga: tiempo ocioso, ajustado o sobreesfuerzo.
+`validar_filas` señala los P sin potencial y los códigos o nombres comerciales duplicados, sin modificar la tabla. `cuadrar_cobertura` resume, por comercial y en total, si el plan cubre el objetivo y cómo queda la carga: tiempo ocioso, ajustado o sobreesfuerzo. Las visitas demandadas son las que hay que hacer de verdad (`visitas_a_realizar`), así que el turno Siguiente y el 0 manual no generan sobreesfuerzo.
 
 ## Pruebas
 
