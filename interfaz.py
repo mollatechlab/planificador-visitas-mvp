@@ -45,6 +45,7 @@ COLUMNAS_CALCULADAS = (
     "dato_incompleto",
     "segmento",
     "visitas_recomendadas",
+    "turno",
     "avisos",
     "freq_semanas",
     "visitas_a_realizar",
@@ -53,7 +54,7 @@ COLUMNAS_CALCULADAS = (
     "_comercial",
 )
 
-COLUMNAS_SOLO_LECTURA = ("segmento", "visitas_recomendadas", "avisos", "_ref")
+COLUMNAS_SOLO_LECTURA = ("segmento", "visitas_recomendadas", "turno", "avisos", "_ref")
 
 COLUMNAS_TEXTO = (
     "comercial",
@@ -74,6 +75,7 @@ COLUMNAS_VISIBLES = (
     "potencial",
     "segmento",
     "visitas_recomendadas",
+    "turno",
     "visitas_manual",
     "avisos",
     "visitable",
@@ -466,7 +468,22 @@ def configuracion_columnas():
             "label": "Visitas recomendadas",
             "editable": False,
             "width": "small",
-            "help": "Calculadas con la matriz y el horizonte. No se editan.",
+            "help": (
+                "Calculadas con la matriz y el horizonte. No se editan. "
+                "0 con turno Siguiente: este plan no le toca."
+            ),
+        },
+        "turno": {
+            "tipo": "texto",
+            "label": "Turno",
+            "editable": False,
+            "width": "small",
+            "help": (
+                "Solo si la frecuencia supera el horizonte. "
+                "«Este»: entra en este plan. "
+                "«Siguiente»: queda para el siguiente plan y recomienda 0 visitas. "
+                "Visitas manual sigue mandando, también el 0."
+            ),
         },
         "visitas_manual": {
             "tipo": "numero",
@@ -475,7 +492,10 @@ def configuracion_columnas():
             "width": "small",
             "min": 0,
             "step": 1,
-            "help": "Vacío: se usa la recomendada. 0: este cliente no quiere visitas.",
+            "help": (
+                "Vacío: se usa la recomendada. 0: este cliente no quiere visitas. "
+                "Un número manda sobre el turno."
+            ),
         },
         "avisos": {
             "tipo": "texto",
@@ -500,10 +520,11 @@ def orden_columnas(df):
     return columnas
 
 
-def vista_editor(df, horizonte, matriz=None, comercial="Todos"):
-    """Tabla del editor: segmentos, visitas recomendadas y avisos de `validar_filas`.
+def vista_editor(df, horizonte, matriz=None, comercial="Todos", fecha_inicio=None):
+    """Tabla del editor: segmentos, visitas recomendadas, turno y avisos.
 
-    `segmento`, `visitas_recomendadas` y `avisos` son de presentación.
+    `segmento`, `visitas_recomendadas`, `turno` y `avisos` son de presentación.
+    `fecha_inicio` es la del plan: con la misma fecha, el turno no cambia.
     """
     completo = asegurar_refs(df)
     matriz_eff = dict(MATRIZ_FRECUENCIAS if matriz is None else matriz)
@@ -512,6 +533,7 @@ def vista_editor(df, horizonte, matriz=None, comercial="Todos"):
         horizonte,
         matriz_frecuencias=matriz_eff,
         modelo="matriz",
+        start_date=fecha_inicio,
     )
     avisos = validar_filas(completo)
     vista = completo.copy()
@@ -522,6 +544,7 @@ def vista_editor(df, horizonte, matriz=None, comercial="Todos"):
     vista["visitas_recomendadas"] = [
         int(valor) for valor in preparados["visitas_recomendadas"]
     ]
+    vista["turno"] = ["" if _vacio(valor) else str(valor) for valor in preparados["turno"]]
     vista["visitas_manual"] = pd.to_numeric(vista["visitas_manual"], errors="coerce")
     vista["visitable"] = vista["visitable"].astype(bool)
     vista["avisos"] = ["" if _vacio(valor) else str(valor) for valor in avisos["mensajes"]]
@@ -538,6 +561,7 @@ def vista_editor(df, horizonte, matriz=None, comercial="Todos"):
                 "actual",
                 "potencial",
                 "segmento",
+                "turno",
                 "avisos",
                 "_ref",
             )

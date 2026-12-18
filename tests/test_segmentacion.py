@@ -34,10 +34,10 @@ def test_matriz_orientativa_por_defecto():
         ("P", "B"): 5,
         ("B", "B"): 6,
         ("A", "B"): 6,
-        ("C", "C"): 10,
-        ("B", "C"): 10,
-        ("P", "C"): 12,
-        ("A", "C"): 12,
+        ("C", "C"): 14,
+        ("B", "C"): 14,
+        ("P", "C"): 16,
+        ("A", "C"): 16,
     }
     assert ("P", "") not in MATRIZ_FRECUENCIAS
 

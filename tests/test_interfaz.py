@@ -224,6 +224,8 @@ def test_plan_respeta_matriz_estrategia_viernes_y_visitas_manual():
         ejemplo(nombre_comercial="EJEMPLO Crecer CA", codigo="COD-EJEMPLO-CA", tipo="CA'"),
         ejemplo(nombre_comercial="EJEMPLO Defender AA", codigo="COD-EJEMPLO-AA", tipo="AA'"),
     )
+    # Frecuencia 1 para que el horizonte de 1 semana no active el turno.
+    matriz_hueco = {par: 1 for par in MATRIZ_FRECUENCIAS}
     crecer = planificar(
         df,
         horizonte=1,
@@ -232,6 +234,7 @@ def test_plan_respeta_matriz_estrategia_viernes_y_visitas_manual():
         fecha_inicio=INICIO,
         dias=["Lunes"],
         estrategia="crecer",
+        matriz=matriz_hueco,
     )
     defender = planificar(
         df,
@@ -241,6 +244,7 @@ def test_plan_respeta_matriz_estrategia_viernes_y_visitas_manual():
         fecha_inicio=INICIO,
         dias=["Lunes"],
         estrategia="defender_a",
+        matriz=matriz_hueco,
     )
     assert list(crecer["agenda"]["Cliente"]) == ["EJEMPLO Crecer CA"]
     assert list(defender["agenda"]["Cliente"]) == ["EJEMPLO Defender AA"]
@@ -269,6 +273,7 @@ def test_plan_respeta_matriz_estrategia_viernes_y_visitas_manual():
         agrupar_ruta=False,
         fecha_inicio=INICIO,
         dias=DIAS,
+        matriz={("A", "A"): 1},
     )
     viernes = cupo["agenda"][pd.to_datetime(cupo["agenda"]["Fecha"]).dt.day_of_week == 4]
     assert int(viernes.groupby("Fecha").size().max()) == 4
@@ -295,6 +300,7 @@ def test_cuadre_por_comercial_y_faltantes_con_actual_y_potencial():
         agrupar_ruta=False,
         fecha_inicio=INICIO,
         dias=DIAS,
+        matriz={("A", "A"): 1},
     )
     # Cupo 2 entre semana y 1 el viernes: 9 huecos por comercial.
     # Norte pide 3 y cabe; Sur pide 12 y entran 9. Cada agenda es independiente.
@@ -337,6 +343,7 @@ def test_cuadre_por_comercial_y_faltantes_con_actual_y_potencial():
         agrupar_ruta=False,
         fecha_inicio=INICIO,
         dias=DIAS,
+        matriz={("A", "A"): 1},
     )
     assert set(solo_norte["agenda"]["Cliente"]) == {
         "EJEMPLO Norte 00",
@@ -408,7 +415,11 @@ def test_maestro_vacio_y_comercial_vacio_no_rompen_el_plan():
     assert resultado["faltantes"].empty
 
     df = _filas(ejemplo(comercial="", nombre_comercial="EJEMPLO Sin Comercial", codigo="COD-EJEMPLO-SC", tipo="B"))
-    plan = planificar(df, horizonte=4, max_visitas=8, fecha_inicio=INICIO, dias=["Lunes"])
+    # BB' por defecto es cada 6 semanas: en un horizonte de 4 entraría el turno.
+    # Aquí la frecuencia cabe en el horizonte; el test mira el comercial vacío.
+    matriz_b = dict(MATRIZ_FRECUENCIAS)
+    matriz_b[("B", "B")] = 4
+    plan = planificar(df, horizonte=4, max_visitas=8, fecha_inicio=INICIO, dias=["Lunes"], matriz=matriz_b)
     assert plan["agenda"] is not None
     assert "EJEMPLO Sin Comercial" in set(plan["agenda"]["Cliente"])
     assert "Sin comercial" in set(plan["resumen"]["Comercial"])
