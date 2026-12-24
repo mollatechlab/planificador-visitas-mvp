@@ -1633,6 +1633,8 @@ def _registros_panel(
                 "ruta": _texto_ruta(row["ruta"]) if "ruta" in row.index else "",
                 "prioridad": int(row["prioridad"]),
                 "visitas": int(row["visitas_a_realizar"]),
+                "freq": row["freq_semanas"],
+                "manual_cero": _visita_manual(row) == 0,
             }
         )
     return registros
@@ -1668,6 +1670,72 @@ def _orden_para_mover(clientes, rutas_destino):
 
 def _rutas_activas(clientes):
     return {c["ruta"] for c in clientes if c["visitas"] > 0 and c["ruta"]}
+
+
+def _orden_mayor_prioridad(clientes):
+    return list(reversed(_orden_menor_prioridad(clientes)))
+
+
+def _dias_con_cupo(dias, max_visits_day, cupo_viernes, periodos):
+    return [
+        dia
+        for dia in dias
+        if cupo_diario(dia, max_visits_day, cupo_viernes, periodos) > 0
+    ]
+
+
+def _max_visitas_por_espaciado(dias, freq):
+    if not dias or _vacio_freq(freq):
+        return 0
+    minimo = _separacion_dias(freq)
+    n = 0
+    ultimo = None
+    for dia in dias:
+        if ultimo is None or (dia - ultimo).days + 1e-9 >= minimo:
+            n += 1
+            ultimo = dia
+    return n
+
+
+def _clientes_a_anadir(clientes, libres, dias):
+    if libres <= 0:
+        return []
+    actuales = {}
+    topes = {}
+    cache_tope = {}
+    orden = []
+    for cliente in _orden_mayor_prioridad(clientes):
+        if cliente.get("manual_cero") or not cliente["_ref"] or _vacio_freq(cliente.get("freq")):
+            continue
+        clave_freq = float(cliente["freq"])
+        if clave_freq not in cache_tope:
+            cache_tope[clave_freq] = _max_visitas_por_espaciado(dias, cliente["freq"])
+        tope = cache_tope[clave_freq]
+        if int(cliente["visitas"]) >= tope:
+            continue
+        actuales[cliente["_ref"]] = int(cliente["visitas"])
+        topes[cliente["_ref"]] = tope
+        orden.append(cliente)
+    if not orden:
+        return []
+    pendientes = int(libres)
+    while pendientes > 0:
+        avanzo = False
+        for cliente in orden:
+            if pendientes <= 0:
+                break
+            ref = cliente["_ref"]
+            if actuales[ref] < topes[ref]:
+                actuales[ref] += 1
+                pendientes -= 1
+                avanzo = True
+        if not avanzo:
+            break
+    return [
+        (cliente, actuales[cliente["_ref"]])
+        for cliente in orden
+        if actuales[cliente["_ref"]] != int(cliente["visitas"])
+    ]
 
 
 def _clientes_a_reducir(clientes, exceso):
@@ -1734,6 +1802,27 @@ def _id_propuesta(tipo, comercial, destino, cambios):
     return "|".join(partes)
 
 
+def _propuesta_visitas(tipo, comercial, info, cambios, hueco, signo):
+    afectadas = sum(
+        abs(int(cambio["visitas_propuestas"]) - int(cambio["visitas"])) for cambio in cambios
+    )
+    return {
+        "id": _id_propuesta(tipo, comercial, "", cambios),
+        "tipo": tipo,
+        "comercial": comercial,
+        "destino": "",
+        "exceso": hueco,
+        "clientes_afectados": len(cambios),
+        "visitas_afectadas": afectadas,
+        "saldo_antes": int(info["saldo"]),
+        "saldo_despues": int(info["saldo"]) + signo * afectadas,
+        "destino_saldo_antes": None,
+        "destino_saldo_despues": None,
+        "cubre_exceso": afectadas >= hueco,
+        "cambios": cambios,
+    }
+
+
 def _propuesta_reducir(comercial, info, clientes):
     exceso = -int(info["saldo"])
     elegidos = _clientes_a_reducir(clientes, exceso)
@@ -1742,22 +1831,18 @@ def _propuesta_reducir(comercial, info, clientes):
     cambios = [
         _cambio_base(cliente, int(cliente["visitas"]) - 1, comercial) for cliente in elegidos
     ]
-    quitadas = len(cambios)
-    return {
-        "id": _id_propuesta("reducir", comercial, "", cambios),
-        "tipo": "reducir",
-        "comercial": comercial,
-        "destino": "",
-        "exceso": exceso,
-        "clientes_afectados": quitadas,
-        "visitas_afectadas": quitadas,
-        "saldo_antes": int(info["saldo"]),
-        "saldo_despues": int(info["saldo"]) + quitadas,
-        "destino_saldo_antes": None,
-        "destino_saldo_despues": None,
-        "cubre_exceso": quitadas >= exceso,
-        "cambios": cambios,
-    }
+    return _propuesta_visitas("reducir", comercial, info, cambios, exceso, 1)
+
+
+def _propuesta_anadir(comercial, info, clientes, dias):
+    libres = int(info["saldo"])
+    elegidos = _clientes_a_anadir(clientes, libres, dias)
+    if not elegidos:
+        return None
+    cambios = [
+        _cambio_base(cliente, visitas, comercial) for cliente, visitas in elegidos
+    ]
+    return _propuesta_visitas("anadir", comercial, info, cambios, libres, -1)
 
 
 def _propuesta_mover(comercial, info, clientes, por_comercial, rutas):
@@ -1836,7 +1921,9 @@ def panel_de_cuadre(
     cifra manual, en los clientes de menor prioridad que aún tengan al
     menos 2. Mover pasa clientes enteros a un comercial con huecos libres,
     los menos posibles, y solo si ese destino puede absorber todas las
-    visitas movidas.
+    visitas movidas. Añadir sube visitas, de una en una y por prioridad,
+    hasta llenar los huecos libres o hasta que ningún cliente quepa más
+    con la separación mínima.
     """
     if working_days is None:
         working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
@@ -1877,17 +1964,26 @@ def panel_de_cuadre(
         )
 
     rutas = {nombre: _rutas_activas(grupo) for nombre, grupo in grupos.items()}
+    dias_cupo = _dias_con_cupo(
+        dias_del_horizonte(horizon_weeks, start_date, working_days),
+        max_visits_day,
+        cupo_viernes,
+        periodos_viernes,
+    )
     propuestas = []
     for nombre in sorted(por_comercial):
         info = por_comercial[nombre]
-        if info["saldo"] >= 0:
-            continue
-        reducir = _propuesta_reducir(nombre, info, grupos[nombre])
-        if reducir is not None:
-            propuestas.append(reducir)
-        mover = _propuesta_mover(nombre, info, grupos[nombre], por_comercial, rutas)
-        if mover is not None:
-            propuestas.append(mover)
+        if info["saldo"] < 0:
+            reducir = _propuesta_reducir(nombre, info, grupos[nombre])
+            if reducir is not None:
+                propuestas.append(reducir)
+            mover = _propuesta_mover(nombre, info, grupos[nombre], por_comercial, rutas)
+            if mover is not None:
+                propuestas.append(mover)
+        elif info["saldo"] > 0:
+            anadir = _propuesta_anadir(nombre, info, grupos[nombre], dias_cupo)
+            if anadir is not None:
+                propuestas.append(anadir)
 
     return {
         "por_comercial": por_comercial,

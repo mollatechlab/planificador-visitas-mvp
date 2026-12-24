@@ -555,6 +555,7 @@ def _mostrar_panel_cuadre(horizonte, max_visitas, periodos, fecha_inicio, dias, 
     descartadas = set(st.session_state.get("propuestas_descartadas", []))
     visibles = [propuesta for propuesta in panel["propuestas"] if propuesta["id"] not in descartadas]
     hay_exceso = any(int(info["saldo"]) < 0 for info in panel["por_comercial"].values())
+    hay_ocioso = any(int(info["saldo"]) > 0 for info in panel["por_comercial"].values())
     if not visibles:
         if hay_exceso:
             st.info(
@@ -562,8 +563,13 @@ def _mostrar_panel_cuadre(horizonte, max_visitas, periodos, fecha_inicio, dias, 
                 "o no se puede quitar una visita sin bajar de 1, "
                 "o ningún otro comercial tiene huecos para absorber el traslado entero."
             )
+        elif hay_ocioso:
+            st.info(
+                "Hay huecos libres, pero ningún cliente visitable con datos completos "
+                "puede recibir otra visita respetando la separación mínima."
+            )
         else:
-            st.caption("Nadie está por encima del cupo. No hay propuestas.")
+            st.caption("Nadie está por encima del cupo ni tiene huecos libres. No hay propuestas.")
         return
 
     for propuesta in visibles:
@@ -584,6 +590,16 @@ def _pintar_propuesta(propuesta):
         )
         if not propuesta["cubre_exceso"]:
             texto += " Con esto no se cubre todo el exceso. Se puede aceptar y volver a proponer."
+    elif tipo == "anadir":
+        st.markdown(f"**Añadir visitas a clientes de {comercial}**")
+        texto = (
+            f"Se añaden {propuesta['visitas_afectadas']} visitas a "
+            f"{propuesta['clientes_afectados']} clientes de mayor prioridad, "
+            f"de una en una y por turnos. Hay {propuesta['exceso']} huecos libres. "
+            "No se pasa de lo que cabe con la separación mínima."
+        )
+        if not propuesta["cubre_exceso"]:
+            texto += " Con esto no se llenan todos los huecos."
     else:
         st.markdown(f"**Mover clientes de {comercial} a {destino}**")
         texto = (
@@ -612,17 +628,17 @@ def _pintar_propuesta(propuesta):
         st.session_state.clientes = aplicar_propuesta(st.session_state.clientes, propuesta)
         st.session_state.plan_generated = False
         st.session_state._reset_editor = True
-        if tipo == "reducir":
-            st.session_state.aviso_propuesta = (
-                f"Propuesta aceptada. {comercial} pasa de {frase_saldo(propuesta['saldo_antes'])} "
-                f"a {frase_saldo(propuesta['saldo_despues'])}."
-            )
-        else:
+        if tipo == "mover":
             st.session_state.aviso_propuesta = (
                 f"Propuesta aceptada. {comercial} pasa de {frase_saldo(propuesta['saldo_antes'])} "
                 f"a {frase_saldo(propuesta['saldo_despues'])}. "
                 f"{destino} pasa de {frase_saldo(propuesta['destino_saldo_antes'])} "
                 f"a {frase_saldo(propuesta['destino_saldo_despues'])}."
+            )
+        else:
+            st.session_state.aviso_propuesta = (
+                f"Propuesta aceptada. {comercial} pasa de {frase_saldo(propuesta['saldo_antes'])} "
+                f"a {frase_saldo(propuesta['saldo_despues'])}."
             )
         st.rerun()
     if col_descartar.button("Descartar", key=f"descartar-{clave}"):
