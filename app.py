@@ -557,7 +557,9 @@ def _mostrar_panel_cuadre(horizonte, max_visitas, periodos, fecha_inicio, dias, 
     hay_exceso = any(int(info["saldo"]) < 0 for info in panel["por_comercial"].values())
     hay_ocioso = any(int(info["saldo"]) > 0 for info in panel["por_comercial"].values())
     if not visibles:
-        if hay_exceso:
+        if panel["propuestas"]:
+            st.caption("Has descartado las propuestas de este cuadre.")
+        elif hay_exceso:
             st.info(
                 "Hay comerciales por encima del cupo, pero no cabe una propuesta: "
                 "o no se puede quitar una visita sin bajar de 1, "
@@ -592,10 +594,17 @@ def _pintar_propuesta(propuesta):
             texto += " Con esto no se cubre todo el exceso. Se puede aceptar y volver a proponer."
     elif tipo == "anadir":
         st.markdown(f"**Añadir visitas a clientes de {comercial}**")
+        n_visitas = int(propuesta["visitas_afectadas"])
+        n_clientes = int(propuesta["clientes_afectados"])
+        n_huecos = int(propuesta["exceso"])
+        verbo = "añade" if n_visitas == 1 else "añaden"
+        palabra_visita = "visita" if n_visitas == 1 else "visitas"
+        palabra_cliente = "cliente" if n_clientes == 1 else "clientes"
+        palabra_hueco = "hueco libre" if n_huecos == 1 else "huecos libres"
         texto = (
-            f"Se añaden {propuesta['visitas_afectadas']} visitas a "
-            f"{propuesta['clientes_afectados']} clientes de mayor prioridad, "
-            f"de una en una y por turnos. Hay {propuesta['exceso']} huecos libres. "
+            f"Se {verbo} {n_visitas} {palabra_visita} a "
+            f"{n_clientes} {palabra_cliente} de mayor prioridad, "
+            f"de una en una y por turnos. Hay {n_huecos} {palabra_hueco}. "
             "No se pasa de lo que cabe con la separación mínima."
         )
         if not propuesta["cubre_exceso"]:
