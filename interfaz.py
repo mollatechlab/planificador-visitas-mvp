@@ -1235,8 +1235,9 @@ def aviso_no_programadas(total):
     palabra = "visita" if total == 1 else "visitas"
     return (
         f"Hay {total} {palabra} sin programar. "
-        "No se colocan si no respetan la separación mínima de su frecuencia "
-        "o si no quedan huecos. El detalle está en «Visitas no programadas»."
+        "No se colocan si no respetan la separación mínima de su frecuencia, "
+        "si no quedan huecos o si no hay un día con ruta compatible. "
+        "El detalle está en «Visitas no programadas»."
     )
 
 

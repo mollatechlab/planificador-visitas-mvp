@@ -27,13 +27,16 @@ Entre dos visitas consecutivas del mismo cliente hay al menos su
 frecuencia en semanas (frecuencia × 7 días naturales). Si una visita no
 cabe con esa separación, no se programa. Las visitas de cada cliente se
 reparten por el horizonte apuntando a fechas objetivo separadas
-horizonte/visitas. `generar_plan` sigue devolviendo solo la agenda;
+horizonte/visitas. Cada comercial, en un mismo día, lleva como mucho dos
+rutas numeradas, y si son dos tienen que ser vecinas (números seguidos).
+`generar_plan` sigue devolviendo solo la agenda;
 `generar_plan_detallado` añade las visitas que no se han podido colocar.
 """
 
 from datetime import date, datetime, timedelta
 import hashlib
 import math
+import re
 
 import numpy as np
 import pandas as pd
@@ -157,6 +160,10 @@ COLUMNAS_AGENDA_INTERNAS = ("_id_interno", "_fecha")
 
 MOTIVO_SEPARACION = "separación mínima"
 MOTIVO_HUECOS = "sin huecos"
+MOTIVO_RUTA = "ruta"
+
+VENTANA_RUTA_MIN_DIAS = 3
+_RUTA_NUMERO = re.compile(r"^(?:RUTA\s+)?(\d+)$", re.IGNORECASE)
 
 COLUMNAS_NO_PROGRAMADAS = [
     "Comercial",
@@ -965,21 +972,85 @@ def _fecha_objetivo(dias, indice, total):
     return inicio + timedelta(days=offset)
 
 
-def _misma_ruta(carga, dia, ruta):
-    if not ruta or ruta == "nan":
+def _numero_ruta(valor):
+    """Número de ruta, o None si está vacía o no es una ruta numerada.
+
+    Acepta `3`, `3.0` y `RUTA 3`. El resto (vacío, `RUTA V.`, texto) no
+    cuenta como ruta: es compatible con cualquier día.
+    """
+    if _vacio(valor):
+        return None
+    texto = str(valor).strip()
+    if not texto or texto.lower() == "nan":
+        return None
+    coincidencia = _RUTA_NUMERO.fullmatch(texto)
+    if coincidencia:
+        return int(coincidencia.group(1))
+    try:
+        numero = float(texto.replace(",", "."))
+    except ValueError:
+        return None
+    if math.isnan(numero) or numero < 0:
+        return None
+    if not math.isclose(numero, round(numero), rel_tol=0.0, abs_tol=1e-9):
+        return None
+    return int(round(numero))
+
+
+def _rutas_numericas(carga, dia):
+    return {
+        numero
+        for numero in (_numero_ruta(visita.get("ruta")) for visita in carga[dia])
+        if numero is not None
+    }
+
+
+def _ruta_compatible(carga, dia, ruta):
+    """True si meter `ruta` en `dia` deja como mucho dos rutas vecinas."""
+    numero = _numero_ruta(ruta)
+    if numero is None:
+        return True
+    existentes = _rutas_numericas(carga, dia)
+    if not existentes or numero in existentes:
+        return True
+    if len(existentes) >= 2:
         return False
-    return any(str(visita.get("ruta", "")) == ruta for visita in carga[dia])
+    unica = next(iter(existentes))
+    return abs(unica - numero) == 1
+
+
+def _radio_ventana(freq):
+    """Mitad de la frecuencia, en días naturales, con un mínimo de 3."""
+    radio = int(round(_freq_numero(freq) * 3.5))
+    if radio < VENTANA_RUTA_MIN_DIAS:
+        return VENTANA_RUTA_MIN_DIAS
+    return radio
+
+
+def _en_ventana(dia, objetivo, radio):
+    if objetivo is None:
+        return True
+    return abs((dia - objetivo).days) <= radio
+
+
+def _rango_ruta(carga, dia, ruta):
+    """0 misma ruta, 1 ruta vecina, 2 día sin rutas numeradas."""
+    numero = _numero_ruta(ruta)
+    existentes = _rutas_numericas(carga, dia)
+    if numero is not None and numero in existentes:
+        return 0
+    if existentes:
+        return 1
+    return 2
 
 
 def _elegir_dia(candidatos, objetivo, carga, cuenta, ruta, prefer_routes):
-    """Día factible más cercano al objetivo. La ruta solo desempata."""
+    """Día compatible: misma ruta, vecina, vacío; luego cercanía al objetivo."""
 
     def clave(dia):
         distancia = abs((dia - objetivo).days) if objetivo is not None else 0
-        ruta_penaliza = 0
-        if prefer_routes and not _misma_ruta(carga, dia, ruta):
-            ruta_penaliza = 1
-        return (distancia, ruta_penaliza, cuenta[dia], dia)
+        rango = _rango_ruta(carga, dia, ruta) if prefer_routes else 0
+        return (rango, distancia, cuenta[dia], dia)
 
     return min(candidatos, key=clave)
 
@@ -1027,14 +1098,30 @@ def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None
                 motivos.append(MOTIVO_HUECOS)
                 break
             candidatos = [
-                dia for dia in con_hueco if _respeta_separacion(dia, asignados, minimo)
+                dia
+                for dia in con_hueco
+                if _respeta_separacion(dia, asignados, minimo)
+                and (not asignados or (dia - max(asignados)).days + 1e-9 >= minimo)
             ]
             if not candidatos:
                 motivos.append(MOTIVO_SEPARACION)
-                break
+                continue
             objetivo = _fecha_objetivo(dias, indice, objetivo_visitas)
+            radio = _radio_ventana(freq)
+            compatibles = [
+                dia
+                for dia in candidatos
+                if _en_ventana(dia, objetivo, radio) and _ruta_compatible(carga, dia, ruta)
+            ]
+            if not compatibles:
+                compatibles = [
+                    dia for dia in candidatos if _ruta_compatible(carga, dia, ruta)
+                ]
+            if not compatibles:
+                motivos.append(MOTIVO_RUTA)
+                continue
             mejor = _elegir_dia(
-                candidatos, objetivo, carga, cuenta, ruta, prefer_routes
+                compatibles, objetivo, carga, cuenta, ruta, prefer_routes
             )
             carga[mejor].append(
                 {
@@ -1287,7 +1374,8 @@ def generar_plan(
     al menos 1 visita si el cliente entra en el plan.
 
     Entre dos visitas del mismo cliente hay al menos frecuencia × 7 días
-    naturales. Si una visita no cabe, no se programa.
+    naturales. Si una visita no cabe, no se programa. En un mismo día y
+    comercial caben como mucho dos rutas numeradas, y solo si son vecinas.
     """
     agenda, _no_programadas = generar_plan_detallado(
         df,

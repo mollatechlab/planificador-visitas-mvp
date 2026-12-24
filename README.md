@@ -58,9 +58,11 @@ Con `Todos`, la agenda junta las visitas de cada comercial y lleva la columna `C
 
 Si, después de generar, cambias el desplegable de comercial, el plan generado se oculta y aparece: «Has cambiado de comercial. Pulsa «🚀 Generar Plan de Visitas» para generar el plan de nuevo.» El comercial con el que se generó queda guardado en la sesión y se compara con el selector.
 
-Entre dos visitas consecutivas del mismo cliente hay al menos su frecuencia en semanas, contada en días naturales (frecuencia × 7). Es una regla dura: si una visita no cabe con esa separación, no se programa. Se prefieren menos visitas a menos separación. Las visitas de cada cliente se reparten por el horizonte: la visita `i` de `n` apunta a una fecha objetivo separada horizonte/visitas, sin bajar nunca de la frecuencia. Siguen valiendo un cliente como máximo una vez al día, la prioridad, el cupo diario, el viernes por temporada, el turno cuando la frecuencia supera el horizonte y las visitas editadas a mano. Agrupar por ruta solo desempata entre días ya válidos: no rompe la separación.
+Entre dos visitas consecutivas del mismo cliente hay al menos su frecuencia en semanas, contada en días naturales (frecuencia × 7). Es una regla dura: si una visita no cabe con esa separación, no se programa. Se prefieren menos visitas a menos separación. Las visitas de cada cliente se reparten por el horizonte: la visita `i` de `n` apunta a una fecha objetivo separada horizonte/visitas, sin bajar nunca de la frecuencia. Siguen valiendo un cliente como máximo una vez al día, la prioridad, el cupo diario, el viernes por temporada, el turno cuando la frecuencia supera el horizonte y las visitas editadas a mano.
 
-Si quedan visitas sin programar, un aviso indica el total y una tabla por cliente muestra visitas objetivo, programadas, no programadas y el motivo: `separación mínima` o `sin huecos`. Esas visitas también salen en «Qué falta» del cuadre, porque el objetivo no se ha cubierto. El panel de cuadre en vivo no cambia: sigue midiendo huecos frente a visitas a realizar, antes de generar la agenda.
+Por comercial y día caben como mucho dos rutas numeradas (`3` o `RUTA 3`), y si hay dos tienen que ser vecinas (2 y 3). Una ruta vacía o no numerada no cuenta. Cada visita mira primero una ventana de media frecuencia (en días, mínimo 3) alrededor de su fecha objetivo. Si ahí no hay un día con ruta compatible, busca en el resto del horizonte a partir de la visita anterior más la separación. El motivo `ruta` solo aparece si no queda ningún día factible con ruta compatible.
+
+Si quedan visitas sin programar, un aviso indica el total y una tabla por cliente muestra visitas objetivo, programadas, no programadas y el motivo: `separación mínima`, `sin huecos` o `ruta`. Esas visitas también salen en «Qué falta» del cuadre, porque el objetivo no se ha cubierto. El panel de cuadre en vivo no cambia: sigue midiendo huecos frente a visitas a realizar, antes de generar la agenda.
 
 El bloque **Cuadre por comercial** resume, por comercial y en total, clientes y visitas objetivo frente a lo planificado, si cuadra (`Sí` / `No`), los huecos, el saldo, el porcentaje de carga y el estado (`Tiempo ocioso`, `Ajustado` o `Sobreesfuerzo`). Si alguien no cuadra, una tabla indica qué falta: comercial, cliente, actual, potencial y las visitas objetivo, planificadas y faltantes. Un cliente con turno `Siguiente` no es objetivo: no cuenta en la demanda ni sale en qué falta.
 
@@ -115,6 +117,8 @@ Los viernes dependen de la temporada, y la temporada se repite cada año. Por de
 ## Separación y visitas no programadas
 
 La frecuencia de la matriz (o del mapa legado A/B/C/P) es el mínimo entre visitas del mismo cliente. Con frecuencia 2, dos visitas no pueden quedar a menos de 14 días naturales. Un cliente no sale dos veces el mismo día. Si el horizonte, el cupo o esa separación no dejan hueco, la visita queda fuera y se informa.
+
+La misma dureza vale para las rutas del día: como mucho dos números, y solo si son vecinos. Si ni en la ventana ni en el resto del horizonte queda un día con ruta compatible, el motivo es `ruta`. Si el bloqueo es el cupo o la separación, el motivo sigue siendo `sin huecos` o `separación mínima`.
 
 `generar_plan` sigue devolviendo solo la agenda. `generar_plan_detallado` devuelve también la tabla de no programadas. La pantalla usa esa tabla para el aviso, el listado y la hoja `No programadas` del Excel.
 
