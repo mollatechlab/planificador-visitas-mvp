@@ -6,7 +6,7 @@ from datetime import date
 import pandas as pd
 
 from planificador import generar_plan
-from util_ejemplo import DIAS, ejemplo, tabla
+from util_ejemplo import DIAS, ejemplo, fechas_reales, tabla
 
 INICIO = date(2026, 1, 5)
 
@@ -58,7 +58,7 @@ def test_freq_map_se_mantiene_y_el_p_simple_sigue_en_la_agenda():
     assert set(agenda.loc[agenda["Cliente"] == "EJEMPLO Potencial P", "Tipo"]) == {"P"}
     assert not agenda.duplicated(["Fecha", "Cliente"]).any()
 
-    viernes = agenda[pd.to_datetime(agenda["Fecha"]).dt.day_of_week == 4]
+    viernes = agenda[fechas_reales(agenda).dt.day_of_week == 4]
     if not viernes.empty:
         assert int(viernes.groupby("Fecha").size().max()) <= 8 // 2
 

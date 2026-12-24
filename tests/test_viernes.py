@@ -54,7 +54,7 @@ def test_el_plan_llena_el_viernes_a_la_mitad_con_maximo_par_e_impar():
         agenda = _llenar(maximo, total)
         assert len(agenda) == total
         assert not agenda.duplicated(["Fecha", "Cliente"]).any()
-        conteo = agenda.groupby("Fecha").size()
+        conteo = agenda.groupby("_fecha").size()
         viernes = 0
         otros = 0
         for fecha, visitas in conteo.items():

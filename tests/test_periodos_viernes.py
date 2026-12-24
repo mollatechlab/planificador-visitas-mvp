@@ -170,10 +170,10 @@ def test_la_agenda_y_el_saldo_siguen_el_viernes_de_cada_fecha():
         periodos_viernes=periodos,
     )
     conteo = agenda.groupby("Fecha").size()
-    assert "2026-03-20" not in set(agenda["Fecha"])
-    assert "2026-03-27" not in set(agenda["Fecha"])
-    assert int(conteo["2026-04-03"]) == 4
-    assert int(conteo["2026-04-10"]) == 4
+    assert "20/03/2026" not in set(agenda["Fecha"])
+    assert "27/03/2026" not in set(agenda["Fecha"])
+    assert int(conteo["03/04/2026"]) == 4
+    assert int(conteo["10/04/2026"]) == 4
     assert len(agenda) == huecos_disponibles(4, 8, CRUCE, DIAS, periodos=periodos)
 
     # Un solo cliente a 0 visitas: el saldo es el hueco. Invierno cabe en 384.
