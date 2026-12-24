@@ -229,14 +229,18 @@ from interfaz import (
     aplicar_edicion,
     aplicar_propuesta,
     asegurar_refs,
+    aviso_no_programadas,
     calcular_panel,
     cargar_maestro_inicial,
     columnas_orden_dia,
     configuracion_columnas,
+    etiqueta_dia_mapa,
     exportar_maestro_csv,
     exportar_maestro_excel,
     exportar_plan_excel,
+    fechas_agenda,
     filas_mapa,
+    filtrar_agenda_dia,
     frase_saldo,
     leer_tabla,
     maestro_vacio,
@@ -256,7 +260,7 @@ from interfaz import (
     tabla_preview,
     vista_editor,
 )
-from planificador import TURNO_SIGUIENTE
+from planificador import TURNO_SIGUIENTE, agenda_sin_internas
 
 marcar_modulos_recien_importados(_ya_importados)
 
@@ -367,14 +371,28 @@ def _mostrar_plan(resultado, comercial, fecha):
     agenda = resultado["agenda"]
     resumen = resultado["resumen"]
     faltantes = resultado["faltantes"]
+    no_programadas = resultado.get("no_programadas")
+    total_no_programadas = int(resultado.get("visitas_no_programadas") or 0)
 
     st.subheader("Cuadre por comercial")
     st.caption(
         "Cada comercial tiene su propia agenda y su propio cupo, viernes incluido. "
         "Cuadra cuando cada cliente objetivo tiene todas sus visitas. "
-        "Quien sale con turno Siguiente no es objetivo y no aparece en qué falta."
+        "Quien sale con turno Siguiente no es objetivo y no aparece en qué falta. "
+        "Si una visita no cabe con la separación de su frecuencia, no se programa "
+        "y cuenta como pendiente."
     )
     st.dataframe(resumen, hide_index=True, width="stretch")
+
+    aviso = aviso_no_programadas(total_no_programadas)
+    if aviso:
+        st.warning(aviso)
+        st.subheader("Visitas no programadas")
+        st.caption(
+            "Por cliente: visitas objetivo, programadas y no programadas. "
+            "El motivo es «separación mínima» o «sin huecos»."
+        )
+        st.dataframe(no_programadas, hide_index=True, width="stretch")
 
     if not faltantes.empty:
         st.subheader("Qué falta")
@@ -394,7 +412,7 @@ def _mostrar_plan(resultado, comercial, fecha):
     else:
         total_visits = len(agenda)
         clients_covered = agenda["Cliente"].nunique() if "Cliente" in agenda.columns else 0
-        plan_days_count = agenda["Fecha"].nunique() if "Fecha" in agenda.columns else 0
+        plan_days_count = len(fechas_agenda(agenda))
         st.success(
             f"✅ Plan generado: **{total_visits}** visitas a **{clients_covered}** clientes "
             f"en {plan_days_count} días laborables"
@@ -405,35 +423,38 @@ def _mostrar_plan(resultado, comercial, fecha):
         col3.metric("Promedio visitas/día", f"{total_visits / max(plan_days_count, 1):.1f}")
 
         st.subheader("📋 Agenda de Visitas")
-        visible = agenda.drop(columns=["_id_interno"], errors="ignore")
+        visible = agenda_sin_internas(agenda)
         st.dataframe(visible, width="stretch", height=350)
 
         st.subheader("🗺️ Mapa de la ruta del día")
-        if "Fecha" not in agenda.columns or agenda["Fecha"].empty:
+        fechas_disponibles = fechas_agenda(agenda)
+        if not fechas_disponibles:
             st.info("La agenda no trae fechas para el mapa.")
         else:
-            fechas_disponibles = sorted(agenda["Fecha"].unique())
             dia_sel = st.selectbox(
                 "Selecciona un día para ver el mapa",
                 fechas_disponibles,
+                format_func=etiqueta_dia_mapa,
                 key="dia_mapa",
             )
-            dia_df = agenda[agenda["Fecha"] == dia_sel].copy()
+            dia_df = filtrar_agenda_dia(agenda, dia_sel)
             map_data = filas_mapa(agenda, dia_sel)
+            etiqueta = etiqueta_dia_mapa(dia_sel)
             if map_data:
                 map_df = pd.DataFrame(map_data)
                 st.map(map_df[["lat", "lon"]], zoom=10, width="stretch")
                 st.caption(
-                    f"Día {dia_sel}: {len(dia_df)} visitas · {len(map_data)} con ubicación en el mapa"
+                    f"Día {etiqueta}: {len(dia_df)} visitas · {len(map_data)} con ubicación en el mapa"
                 )
                 st.write("**Orden sugerido de visitas (por aparición):**")
                 columnas = columnas_orden_dia(dia_df)
                 if columnas:
-                    st.dataframe(dia_df[columnas], width="stretch", hide_index=True)
+                    visibles_dia = agenda_sin_internas(dia_df)
+                    st.dataframe(visibles_dia[columnas], width="stretch", hide_index=True)
             else:
                 st.info("No hay coordenadas disponibles para las localidades de este día.")
 
-    datos_plan = exportar_plan_excel(agenda, resumen, faltantes)
+    datos_plan = exportar_plan_excel(agenda, resumen, faltantes, no_programadas)
     st.download_button(
         label="⬇️ Descargar Plan en Excel",
         data=datos_plan,
@@ -726,6 +747,7 @@ agrupar_ruta = st.sidebar.checkbox(
 fecha_inicio = st.sidebar.date_input(
     "Fecha de inicio",
     datetime.today() + timedelta(days=1),
+    format="DD/MM/YYYY",
     key="fecha_inicio",
 )
 dias = st.sidebar.multiselect(

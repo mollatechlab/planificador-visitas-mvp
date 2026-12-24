@@ -275,7 +275,7 @@ def test_plan_respeta_matriz_estrategia_viernes_y_visitas_manual():
         dias=DIAS,
         matriz={("A", "A"): 1},
     )
-    viernes = cupo["agenda"][pd.to_datetime(cupo["agenda"]["Fecha"]).dt.day_of_week == 4]
+    viernes = cupo["agenda"][pd.to_datetime(cupo["agenda"]["_fecha"]).dt.day_of_week == 4]
     assert int(viernes.groupby("Fecha").size().max()) == 4
     assert len(cupo["agenda"]) == 36
 
@@ -399,12 +399,17 @@ def test_excel_del_plan_trae_agenda_cuadre_y_faltantes():
     libro = pd.ExcelFile(BytesIO(exportar_plan_excel(
         resultado["agenda"], resultado["resumen"], resultado["faltantes"]
     )))
-    assert libro.sheet_names == ["Agenda", "Cuadre", "Faltantes"]
+    assert libro.sheet_names == ["Agenda", "Cuadre", "Faltantes", "No programadas"]
+    agenda_xlsx = pd.read_excel(libro, sheet_name="Agenda")
+    assert "_id_interno" not in agenda_xlsx.columns
+    assert "_fecha" not in agenda_xlsx.columns
+    assert "Frecuencia (sem.)" in agenda_xlsx.columns
+    assert "Semanas desde la anterior" in agenda_xlsx.columns
     cuadre = pd.read_excel(libro, sheet_name="Cuadre")
     assert "Cuadra" in cuadre.columns
     assert "Estado" in cuadre.columns
     vacio = pd.ExcelFile(BytesIO(exportar_plan_excel(None, None, None)))
-    assert vacio.sheet_names == ["Agenda", "Cuadre", "Faltantes"]
+    assert vacio.sheet_names == ["Agenda", "Cuadre", "Faltantes", "No programadas"]
 
 
 def test_maestro_vacio_y_comercial_vacio_no_rompen_el_plan():

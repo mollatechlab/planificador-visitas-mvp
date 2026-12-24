@@ -96,11 +96,11 @@ def test_todos_reciben_visitas_y_ningun_cliente_repite_dia():
     assert dup["Cliente"].nunique() == 12
     assert int(dup.groupby("Fecha")["Cliente"].nunique().max()) >= 2
 
-    # Espaciado por frecuencia (tipo B: dos visitas, hueco mínimo de la regla).
-    min_gap = max(1, int(FREQ["B"] * 5 * 0.7))
+    # Espaciado por frecuencia (tipo B: dos visitas, al menos frecuencia × 7 días).
+    min_gap = int(FREQ["B"] * 7)
     b_names = set(visitables.loc[visitables["tipo"] == "B", "nombre_comercial"])
     for nombre, grupo in agenda[agenda["Cliente"].isin(b_names)].groupby("Cliente"):
-        fechas = sorted(pd.to_datetime(grupo["Fecha"]))
+        fechas = sorted(pd.to_datetime(grupo["_fecha"]))
         assert len(fechas) >= 2
         for previa, siguiente in zip(fechas, fechas[1:]):
             assert (siguiente - previa).days >= min_gap

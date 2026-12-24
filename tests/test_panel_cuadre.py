@@ -203,12 +203,12 @@ def test_el_plan_respeta_el_cupo_de_viernes_indicado():
     for cupo in (None, 0, 6, 8):
         esperado = 4 if cupo is None else cupo
         agenda = _agenda_cupo(cupo)
-        viernes = agenda[pd.to_datetime(agenda["Fecha"]).dt.day_of_week == 4]
+        viernes = agenda[pd.to_datetime(agenda["_fecha"]).dt.day_of_week == 4]
         if esperado == 0:
             assert viernes.empty
         else:
             assert int(viernes.groupby("Fecha").size().max()) == esperado
-        otros = agenda[pd.to_datetime(agenda["Fecha"]).dt.day_of_week != 4]
+        otros = agenda[pd.to_datetime(agenda["_fecha"]).dt.day_of_week != 4]
         assert int(otros.groupby("Fecha").size().max()) == 8
 
 

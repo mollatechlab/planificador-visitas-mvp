@@ -46,15 +46,21 @@ En la barra lateral:
 - Comercial: `Todos` o uno concreto. El plan y la tabla visible se limitan a esa selección; el resto del maestro se conserva.
 - Estrategia: `Crecer (por defecto)` o `Defender clientes A`.
 - Matriz orientativa editable (`actual × potencial`, en semanas).
-- Horizonte, máximo de visitas por día, agrupar por ruta, fecha de inicio y días laborables.
+- Horizonte, máximo de visitas por día, agrupar por ruta, fecha de inicio (dd/mm/aaaa) y días laborables.
 - Redondeo de las visitas recomendadas: `Hacia arriba` (el cálculo de siempre y el valor por defecto) o `Al más cercano`.
 - Viernes por temporada, en una tabla editable: nombre, inicio y fin (día/mes, se repiten cada año) y visitas del viernes. Por defecto, invierno (1/10–31/3) va a 0 y verano (1/4–30/9) a la mitad del máximo, hacia abajo.
 
 Al generar el plan se llama al motor en modo matriz, con la matriz editada, la estrategia, el redondeo elegido, el viernes de cada fecha según la temporada y las visitas manuales. Cada comercial tiene su propia agenda.
 
+Entre dos visitas consecutivas del mismo cliente hay al menos su frecuencia en semanas, contada en días naturales (frecuencia × 7). Es una regla dura: si una visita no cabe con esa separación, no se programa. Se prefieren menos visitas a menos separación. Las visitas de cada cliente se reparten por el horizonte: la visita `i` de `n` apunta a una fecha objetivo separada horizonte/visitas, sin bajar nunca de la frecuencia. Siguen valiendo un cliente como máximo una vez al día, la prioridad, el cupo diario, el viernes por temporada, el turno cuando la frecuencia supera el horizonte y las visitas editadas a mano. Agrupar por ruta solo desempata entre días ya válidos: no rompe la separación.
+
+Si quedan visitas sin programar, un aviso indica el total y una tabla por cliente muestra visitas objetivo, programadas, no programadas y el motivo: `separación mínima` o `sin huecos`. Esas visitas también salen en «Qué falta» del cuadre, porque el objetivo no se ha cubierto. El panel de cuadre en vivo no cambia: sigue midiendo huecos frente a visitas a realizar, antes de generar la agenda.
+
 El bloque **Cuadre por comercial** resume, por comercial y en total, clientes y visitas objetivo frente a lo planificado, si cuadra (`Sí` / `No`), los huecos, el saldo, el porcentaje de carga y el estado (`Tiempo ocioso`, `Ajustado` o `Sobreesfuerzo`). Si alguien no cuadra, una tabla indica qué falta: comercial, cliente, actual, potencial y las visitas objetivo, planificadas y faltantes. Un cliente con turno `Siguiente` no es objetivo: no cuenta en la demanda ni sale en qué falta.
 
-Se mantienen la agenda, el mapa del día (no falla si falta la ruta, y localiza la localidad aunque lleve tildes) y la descarga del plan en Excel, con las hojas `Agenda`, `Cuadre` y `Faltantes`.
+La agenda, en pantalla y en Excel, muestra `Fecha` como dd/mm/aaaa, `Día` en español (lunes…domingo), `Frecuencia (sem.)` y `Semanas desde la anterior` (vacía en la primera visita del cliente en el plan). El orden y el filtro del mapa usan la fecha real, no el texto. El selector del mapa enseña, por ejemplo, `28/12/2026 (lunes)`, y el texto bajo el mapa usa el mismo formato. Los nombres de día no dependen del locale del servidor.
+
+Se mantienen la agenda, el mapa del día (no falla si falta la ruta, y localiza la localidad aunque lleve tildes) y la descarga del plan en Excel, con las hojas `Agenda`, `Cuadre`, `Faltantes` y `No programadas`. La hoja Agenda no incluye `_id_interno`.
 
 ## Panel de cuadre
 
@@ -99,6 +105,12 @@ Un plan que empieza exactamente un horizonte de semanas más tarde avanza esa ve
 El modo legado (`freq_map` por `A`/`B`/`C`/`P`, la llamada antigua) no usa este reparto y mantiene el redondeo hacia arriba, incluido el mínimo de una visita. La pantalla trabaja siempre en modo matriz.
 
 Los viernes dependen de la temporada, y la temporada se repite cada año. Por defecto el invierno (1 de octubre a 31 de marzo, cruza el cambio de año) no tiene visitas el viernes, y el verano (1 de abril a 30 de septiembre) usa la mitad del máximo, redondeando hacia abajo (8 → 4, 7 → 3). Con un plan de 12 semanas que empieza el 19 de diciembre de 2026 todo el horizonte es invierno, así que el cupo de cada comercial es 8 × 4 × 12 = 384, no 432. La tabla de la barra deja cambiar fechas, cupo, y añadir o quitar periodos. El verano sigue a la mitad cuando cambia el máximo, mientras no se haya escrito otro número; el invierno se queda en 0 por el mismo motivo. Un número escrito a mano se conserva y se recorta a 0..máximo. Un viernes que no cae en ningún periodo usa la mitad del máximo. Si dos periodos se pisan, se avisa y cuenta el de más arriba. Una fecha que no es un día/mes válido deja ese periodo fuera. Sin periodos, el motor mantiene el viernes a la mitad: es la llamada antigua.
+
+## Separación y visitas no programadas
+
+La frecuencia de la matriz (o del mapa legado A/B/C/P) es el mínimo entre visitas del mismo cliente. Con frecuencia 2, dos visitas no pueden quedar a menos de 14 días naturales. Un cliente no sale dos veces el mismo día. Si el horizonte, el cupo o esa separación no dejan hueco, la visita queda fuera y se informa.
+
+`generar_plan` sigue devolviendo solo la agenda. `generar_plan_detallado` devuelve también la tabla de no programadas. La pantalla usa esa tabla para el aviso, el listado y la hoja `No programadas` del Excel.
 
 `validar_filas` señala los P sin potencial y los códigos o nombres comerciales duplicados, sin modificar la tabla. `cuadrar_cobertura` resume, por comercial y en total, si el plan cubre el objetivo y cómo queda la carga: tiempo ocioso, ajustado o sobreesfuerzo. Las visitas demandadas son las que hay que hacer de verdad (`visitas_a_realizar`), así que el turno Siguiente y el 0 manual no generan sobreesfuerzo.
 

@@ -17,11 +17,16 @@ import pandas as pd
 from planificador import (
     AYUDA_COLUMNAS,
     COLUMNAS_AGENDA,
+    COLUMNAS_NO_PROGRAMADAS,
     MATRIZ_FRECUENCIAS,
+    agenda_sin_internas,
     asignar_id_interno,
     cuadrar_cobertura,
     cupo_diario,
-    generar_plan,
+    etiqueta_dia_mapa,
+    fechas_agenda,
+    filtrar_agenda_dia,
+    generar_plan_detallado,
     normalizar_segmento,
     panel_de_cuadre,
     periodos_solapados,
@@ -92,7 +97,17 @@ COLUMNAS_VISIBLES = (
     "observaciones",
 )
 
-HOJAS_PLAN = ("Agenda", "Cuadre", "Faltantes")
+HOJAS_PLAN = ("Agenda", "Cuadre", "Faltantes", "No programadas")
+
+COLUMNAS_NO_PROGRAMADAS_VISIBLES = (
+    "Comercial",
+    "Código",
+    "Cliente",
+    "Visitas objetivo",
+    "Programadas",
+    "No programadas",
+    "Motivo",
+)
 
 COLUMNAS_CUADRE = (
     "Comercial",
@@ -979,7 +994,8 @@ def generar_agendas(
 ):
     """Una agenda por comercial (cada uno con su propio cupo) y las concatena.
 
-    Devuelve None si ningún grupo tiene clientes planificables.
+    Devuelve `(agenda, no_programadas)`. `agenda` es None si ningún grupo
+    tiene clientes planificables.
     """
     # Se conserva el índice: el id interno del plan y el del cuadre salen de él.
     if "actual" not in df.columns or "potencial" not in df.columns:
@@ -987,7 +1003,7 @@ def generar_agendas(
     else:
         maestro = df
     if maestro.empty:
-        return None
+        return None, pd.DataFrame(columns=COLUMNAS_NO_PROGRAMADAS)
     params = _parametros_plan(
         horizonte,
         max_visitas,
@@ -1005,20 +1021,36 @@ def generar_agendas(
         grupos.setdefault(etiqueta_comercial(row["comercial"]), []).append(indice)
 
     partes = []
+    incidencias = []
     alguno = False
     for nombre in sorted(grupos):
         sub = maestro.loc[grupos[nombre]]
-        agenda = generar_plan(sub, **params)
+        agenda, no_programadas = generar_plan_detallado(sub, **params)
         if agenda is None:
             continue
         alguno = True
         if not agenda.empty:
             partes.append(agenda)
+        if isinstance(no_programadas, pd.DataFrame) and not no_programadas.empty:
+            bloque = no_programadas.copy()
+            bloque["Comercial"] = nombre
+            incidencias.append(bloque)
     if not alguno:
-        return None
-    if not partes:
-        return pd.DataFrame(columns=COLUMNAS_AGENDA)
-    return pd.concat(partes, ignore_index=True)
+        return None, pd.DataFrame(columns=COLUMNAS_NO_PROGRAMADAS)
+    if partes:
+        agenda = pd.concat(partes, ignore_index=True)
+        if "_fecha" in agenda.columns:
+            agenda = agenda.sort_values(
+                ["_fecha", "Comercial"] if "Comercial" in agenda.columns else ["_fecha"],
+                kind="mergesort",
+            ).reset_index(drop=True)
+    else:
+        agenda = pd.DataFrame(columns=COLUMNAS_AGENDA)
+    if incidencias:
+        faltan = pd.concat(incidencias, ignore_index=True)
+    else:
+        faltan = pd.DataFrame(columns=COLUMNAS_NO_PROGRAMADAS)
+    return agenda, faltan
 
 
 def _fila_cuadre(nombre, bloque):
@@ -1114,8 +1146,9 @@ def planificar(
         dias = list(DIAS_LABORABLES)
     if universo.empty:
         agenda = None
+        no_programadas = pd.DataFrame(columns=COLUMNAS_NO_PROGRAMADAS)
     else:
-        agenda = generar_agendas(
+        agenda, no_programadas = generar_agendas(
             universo,
             horizonte,
             max_visitas,
@@ -1128,6 +1161,8 @@ def planificar(
             redondeo,
             periodos_viernes,
         )
+        if agenda is None:
+            no_programadas = pd.DataFrame(columns=COLUMNAS_NO_PROGRAMADAS)
     params = _parametros_plan(
         horizonte,
         max_visitas,
@@ -1155,6 +1190,7 @@ def planificar(
         redondeo=params["redondeo"],
         periodos_viernes=params["periodos_viernes"],
     )
+    visibles = tabla_no_programadas(no_programadas)
     return {
         "agenda": agenda,
         "cuadre": cuadre,
@@ -1166,8 +1202,40 @@ def planificar(
             params["matriz_frecuencias"],
             estrategia,
         ),
+        "no_programadas": visibles,
+        "visitas_no_programadas": int(visibles["No programadas"].sum())
+        if not visibles.empty
+        else 0,
         "universo": universo.reset_index(drop=True),
     }
+
+
+def tabla_no_programadas(no_programadas):
+    """Lista visible por cliente, sin el id interno."""
+    if not isinstance(no_programadas, pd.DataFrame) or no_programadas.empty:
+        return pd.DataFrame(columns=list(COLUMNAS_NO_PROGRAMADAS_VISIBLES))
+    columnas = [
+        columna
+        for columna in COLUMNAS_NO_PROGRAMADAS_VISIBLES
+        if columna in no_programadas.columns
+    ]
+    tabla = no_programadas.loc[:, columnas].copy()
+    if "No programadas" in tabla.columns:
+        tabla = tabla[tabla["No programadas"] > 0]
+    return tabla.reset_index(drop=True)
+
+
+def aviso_no_programadas(total):
+    """Texto del aviso cuando quedan visitas sin colocar."""
+    total = int(total)
+    if total <= 0:
+        return ""
+    palabra = "visita" if total == 1 else "visitas"
+    return (
+        f"Hay {total} {palabra} sin programar. "
+        "No se colocan si no respetan la separación mínima de su frecuencia "
+        "o si no quedan huecos. El detalle está en «Visitas no programadas»."
+    )
 
 
 def columnas_exportacion(df):
@@ -1207,19 +1275,25 @@ def exportar_maestro_excel(df):
     return buffer.getvalue()
 
 
-def exportar_plan_excel(agenda, resumen, faltantes):
-    """Libro con las hojas Agenda, Cuadre y Faltantes."""
+def exportar_plan_excel(agenda, resumen, faltantes, no_programadas=None):
+    """Libro con Agenda, Cuadre, Faltantes y No programadas.
+
+    La hoja Agenda no lleva `_id_interno` ni `_fecha`.
+    """
     if not isinstance(agenda, pd.DataFrame):
         agenda = pd.DataFrame(columns=COLUMNAS_AGENDA)
+    agenda = agenda_sin_internas(agenda)
     if not isinstance(resumen, pd.DataFrame):
         resumen = pd.DataFrame(columns=list(COLUMNAS_CUADRE))
     if not isinstance(faltantes, pd.DataFrame):
         faltantes = pd.DataFrame(columns=list(COLUMNAS_FALTANTES))
+    visibles = tabla_no_programadas(no_programadas)
     buffer = BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         agenda.to_excel(writer, sheet_name="Agenda", index=False)
         resumen.to_excel(writer, sheet_name="Cuadre", index=False)
         faltantes.to_excel(writer, sheet_name="Faltantes", index=False)
+        visibles.to_excel(writer, sheet_name="No programadas", index=False)
     return buffer.getvalue()
 
 
@@ -1243,10 +1317,15 @@ def coordenadas_localidad(localidad):
 
 
 def filas_mapa(agenda, fecha):
-    """Puntos del día. No falla si falta la columna Ruta."""
-    if not isinstance(agenda, pd.DataFrame) or agenda.empty or "Fecha" not in agenda.columns:
+    """Puntos del día. No falla si falta la columna Ruta.
+
+    El día se compara por la fecha real, no por el texto visible.
+    """
+    if not isinstance(agenda, pd.DataFrame) or agenda.empty:
         return []
-    dia = agenda.loc[agenda["Fecha"] == fecha]
+    if "_fecha" not in agenda.columns and "Fecha" not in agenda.columns:
+        return []
+    dia = filtrar_agenda_dia(agenda, fecha)
     filas = []
     for _, row in dia.iterrows():
         localidad = row["Localidad"] if "Localidad" in row.index else None

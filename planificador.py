@@ -22,6 +22,13 @@ En ese modelo, si la frecuencia es mayor que el horizonte el cliente no
 entra en todos los planes. `le_toca_turno` reparte el grupo de forma
 estable: entra una fracción cercana a horizonte/frecuencia y el resto
 queda para el siguiente plan, con 0 visitas recomendadas.
+
+Entre dos visitas consecutivas del mismo cliente hay al menos su
+frecuencia en semanas (frecuencia × 7 días naturales). Si una visita no
+cabe con esa separación, no se programa. Las visitas de cada cliente se
+reparten por el horizonte apuntando a fechas objetivo separadas
+horizonte/visitas. `generar_plan` sigue devolviendo solo la agenda;
+`generar_plan_detallado` añade las visitas que no se han podido colocar.
 """
 
 from datetime import date, datetime, timedelta
@@ -119,6 +126,17 @@ DIAS_SEMANA = [
     "Domingo",
 ]
 
+# Nombres visibles, en minúsculas. No dependen del locale del servidor.
+DIAS_SEMANA_VISIBLE = [
+    "lunes",
+    "martes",
+    "miércoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "domingo",
+]
+
 COLUMNAS_AGENDA = [
     "Fecha",
     "Día",
@@ -127,7 +145,26 @@ COLUMNAS_AGENDA = [
     "Localidad",
     "Ruta",
     "Tipo",
+    "Frecuencia (sem.)",
+    "Semanas desde la anterior",
     "Observaciones",
+    "_id_interno",
+    "_fecha",
+]
+
+COLUMNAS_AGENDA_INTERNAS = ("_id_interno", "_fecha")
+
+MOTIVO_SEPARACION = "separación mínima"
+MOTIVO_HUECOS = "sin huecos"
+
+COLUMNAS_NO_PROGRAMADAS = [
+    "Comercial",
+    "Código",
+    "Cliente",
+    "Visitas objetivo",
+    "Programadas",
+    "No programadas",
+    "Motivo",
     "_id_interno",
 ]
 
@@ -767,6 +804,73 @@ def _fecha_inicio(start_date):
     return start_date
 
 
+def como_fecha(valor):
+    """`date` a partir de date, datetime, Timestamp o texto dd/mm/aaaa o aaaa-mm-dd."""
+    if valor is None or _vacio(valor):
+        return None
+    if isinstance(valor, datetime):
+        return valor.date()
+    if isinstance(valor, date):
+        return valor
+    if isinstance(valor, pd.Timestamp):
+        if pd.isna(valor):
+            return None
+        return valor.date()
+    texto = str(valor).strip()
+    if not texto or texto.lower() == "nan":
+        return None
+    if len(texto) >= 10 and texto[2] == "/" and texto[5] == "/":
+        try:
+            return date(int(texto[6:10]), int(texto[3:5]), int(texto[0:2]))
+        except ValueError:
+            return None
+    if len(texto) >= 10 and texto[4] == "-" and texto[7] == "-":
+        try:
+            return date(int(texto[0:4]), int(texto[5:7]), int(texto[8:10]))
+        except ValueError:
+            return None
+    try:
+        parsed = pd.to_datetime(texto, dayfirst=True, errors="coerce")
+    except (TypeError, ValueError):
+        return None
+    if parsed is None or pd.isna(parsed):
+        return None
+    return parsed.date()
+
+
+def formatear_fecha(valor):
+    """Fecha visible: dd/mm/aaaa. Vacío si no hay fecha."""
+    fecha = como_fecha(valor)
+    if fecha is None:
+        return ""
+    return f"{fecha.day:02d}/{fecha.month:02d}/{fecha.year:04d}"
+
+
+def nombre_dia(valor):
+    """Día de la semana en español, en minúsculas. Vacío si no hay fecha."""
+    fecha = como_fecha(valor)
+    if fecha is None:
+        return ""
+    return DIAS_SEMANA_VISIBLE[fecha.weekday()]
+
+
+def etiqueta_dia_mapa(valor):
+    """Texto del selector del mapa: «28/12/2026 (lunes)»."""
+    fecha = como_fecha(valor)
+    if fecha is None:
+        return ""
+    return f"{formatear_fecha(fecha)} ({nombre_dia(fecha)})"
+
+
+def _como_datetime(dia):
+    if isinstance(dia, datetime):
+        return dia
+    fecha = como_fecha(dia)
+    if fecha is None:
+        raise ValueError(f"Fecha no reconocida: {dia!r}")
+    return datetime.combine(fecha, datetime.min.time())
+
+
 def dias_del_horizonte(horizon_weeks, start_date, working_days):
     """Días laborables del horizonte, en orden, con la misma regla que el plan."""
     if not working_days:
@@ -803,6 +907,10 @@ def _agenda_vacia():
     return pd.DataFrame(columns=COLUMNAS_AGENDA)
 
 
+def _no_programadas_vacio():
+    return pd.DataFrame(columns=COLUMNAS_NO_PROGRAMADAS)
+
+
 def _tipo_visible(client):
     tipo = client["tipo"] if "tipo" in client.index else ""
     if not _vacio(tipo):
@@ -816,48 +924,117 @@ def _tipo_visible(client):
     return actual
 
 
+def _freq_numero(freq):
+    try:
+        numero = float(freq)
+    except (TypeError, ValueError):
+        return 1.0
+    if math.isnan(numero) or numero <= 0:
+        return 1.0
+    return numero
+
+
+def _separacion_dias(freq):
+    """Días naturales mínimos entre dos visitas: frecuencia × 7."""
+    return _freq_numero(freq) * 7.0
+
+
+def _respeta_separacion(dia, asignados, minimo):
+    return all(abs((dia - otro).days) + 1e-9 >= minimo for otro in asignados)
+
+
+def _fecha_objetivo(dias, indice, total):
+    """Fecha objetivo de la visita `indice` de `total`, repartida por el horizonte.
+
+    La visita 0 apunta al primer día laborable. El resto se separa
+    horizonte/visitas sobre el tramo de calendario que cubren esos días.
+    """
+    if not dias:
+        return None
+    if total <= 1:
+        return dias[0]
+    inicio = dias[0]
+    fin = dias[-1]
+    span = (fin - inicio).days
+    offset = int(round(indice * span / float(total)))
+    if offset < 0:
+        offset = 0
+    if offset > span:
+        offset = span
+    return inicio + timedelta(days=offset)
+
+
+def _misma_ruta(carga, dia, ruta):
+    if not ruta or ruta == "nan":
+        return False
+    return any(str(visita.get("ruta", "")) == ruta for visita in carga[dia])
+
+
+def _elegir_dia(candidatos, objetivo, carga, cuenta, ruta, prefer_routes):
+    """Día factible más cercano al objetivo. La ruta solo desempata."""
+
+    def clave(dia):
+        distancia = abs((dia - objetivo).days) if objetivo is not None else 0
+        ruta_penaliza = 0
+        if prefer_routes and not _misma_ruta(carga, dia, ruta):
+            ruta_penaliza = 1
+        return (distancia, ruta_penaliza, cuenta[dia], dia)
+
+    return min(candidatos, key=clave)
+
+
+def _motivo_unico(motivos):
+    vistos = []
+    for motivo in motivos:
+        if motivo and motivo not in vistos:
+            vistos.append(motivo)
+    if not vistos:
+        return MOTIVO_HUECOS
+    return "; ".join(vistos)
+
+
 def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None, periodos=None):
+    """Coloca visitas con separación dura y fechas objetivo.
+
+    Devuelve `(carga, no_programadas)`. Si una visita no cabe respetando la
+    frecuencia, no se programa: se prefieren menos visitas a menos separación.
+    """
     carga = {dia: [] for dia in dias}
     cuenta = {dia: 0 for dia in dias}
     vistos = {dia: set() for dia in dias}
+    no_programadas = []
 
     for _, client in visitables.iterrows():
-        restantes = int(client["visitas_a_realizar"])
-        if restantes <= 0:
+        objetivo_visitas = int(client["visitas_a_realizar"])
+        if objetivo_visitas <= 0:
             continue
         ruta = str(client.get("ruta", ""))
         client_id = client["_id_interno"]
         freq = client["freq_semanas"]
-        try:
-            freq_num = float(freq)
-        except (TypeError, ValueError):
-            freq_num = 1
-        if math.isnan(freq_num):
-            freq_num = 1
+        freq_num = _freq_numero(freq)
+        minimo = _separacion_dias(freq)
         asignados = []
-        for _ in range(restantes):
-            candidatos = [
+        motivos = []
+        for indice in range(objetivo_visitas):
+            con_hueco = [
                 dia
                 for dia in dias
-                if cuenta[dia] < cupo_diario(dia, max_visits_day, cupo_viernes, periodos) and client_id not in vistos[dia]
+                if cuenta[dia] < cupo_diario(dia, max_visits_day, cupo_viernes, periodos)
+                and client_id not in vistos[dia]
+            ]
+            if not con_hueco:
+                motivos.append(MOTIVO_HUECOS)
+                break
+            candidatos = [
+                dia for dia in con_hueco if _respeta_separacion(dia, asignados, minimo)
             ]
             if not candidatos:
+                motivos.append(MOTIVO_SEPARACION)
                 break
-            if prefer_routes and ruta and ruta != "nan":
-                preferidos = [
-                    dia
-                    for dia in candidatos
-                    if any(str(visita.get("ruta", "")) == ruta for visita in carga[dia])
-                ]
-                if preferidos:
-                    candidatos = preferidos
-            if asignados:
-                ultimo = max(asignados)
-                hueco = max(1, int(freq_num * 5 * 0.7))
-                espaciados = [dia for dia in candidatos if (dia - ultimo).days >= hueco]
-                if espaciados:
-                    candidatos = espaciados
-            mejor = min(candidatos, key=lambda dia: cuenta[dia])
+            objetivo = _fecha_objetivo(dias, indice, objetivo_visitas)
+            mejor = _elegir_dia(
+                candidatos, objetivo, carga, cuenta, ruta, prefer_routes
+            )
             carga[mejor].append(
                 {
                     "codigo": client.get("codigo", ""),
@@ -866,35 +1043,128 @@ def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None
                     "ruta": ruta,
                     "tipo": _tipo_visible(client),
                     "observaciones": client.get("observaciones", ""),
+                    "freq_semanas": freq_num,
                     "_id_interno": client_id,
                 }
             )
             cuenta[mejor] += 1
             vistos[mejor].add(client_id)
             asignados.append(mejor)
-    return carga
+        programadas = len(asignados)
+        faltan = objetivo_visitas - programadas
+        if faltan > 0:
+            codigo = client.get("codigo", "")
+            no_programadas.append(
+                {
+                    "Comercial": "",
+                    "Código": "" if _vacio(codigo) else codigo,
+                    "Cliente": client.get("nombre_comercial", ""),
+                    "Visitas objetivo": objetivo_visitas,
+                    "Programadas": programadas,
+                    "No programadas": faltan,
+                    "Motivo": _motivo_unico(motivos),
+                    "_id_interno": client_id,
+                }
+            )
+    return carga, no_programadas
+
+
+def _freq_visible(freq):
+    numero = _freq_numero(freq) if freq != "" else None
+    if numero is None:
+        return pd.NA
+    if math.isclose(numero, round(numero), rel_tol=0.0, abs_tol=1e-9):
+        return int(round(numero))
+    return numero
+
+
+def _semanas_desde_anterior(dias_enteros):
+    """Texto visible. Vacío en la primera visita del cliente."""
+    if dias_enteros is None:
+        return ""
+    semanas = dias_enteros / 7.0
+    if math.isclose(semanas, round(semanas), rel_tol=0.0, abs_tol=1e-9):
+        return str(int(round(semanas)))
+    return f"{semanas:.1f}"
 
 
 def _filas_agenda(carga):
     filas = []
     for dia in sorted(carga):
+        fecha = como_fecha(dia)
         for visita in carga[dia]:
             filas.append(
                 {
-                    "Fecha": dia.strftime("%Y-%m-%d"),
-                    "Día": dia.strftime("%A"),
+                    "Fecha": formatear_fecha(fecha),
+                    "Día": nombre_dia(fecha),
                     "Código": visita["codigo"],
                     "Cliente": visita["nombre"],
                     "Localidad": visita["localidad"],
                     "Ruta": visita["ruta"],
                     "Tipo": visita["tipo"],
+                    "Frecuencia (sem.)": _freq_visible(visita.get("freq_semanas", "")),
+                    "Semanas desde la anterior": "",
                     "Observaciones": visita["observaciones"],
                     "_id_interno": visita["_id_interno"],
+                    "_fecha": pd.Timestamp(fecha),
                 }
             )
     if not filas:
         return _agenda_vacia()
-    return pd.DataFrame(filas, columns=COLUMNAS_AGENDA)
+    agenda = pd.DataFrame(filas, columns=COLUMNAS_AGENDA)
+    agenda = agenda.sort_values(["_fecha", "Cliente", "_id_interno"], kind="mergesort")
+    anterior = {}
+    semanas = []
+    for _, row in agenda.iterrows():
+        clave = row["_id_interno"]
+        fecha = como_fecha(row["_fecha"])
+        previa = anterior.get(clave)
+        if previa is None or fecha is None:
+            semanas.append("")
+        else:
+            semanas.append(_semanas_desde_anterior((fecha - previa).days))
+        if fecha is not None:
+            anterior[clave] = fecha
+    agenda["Semanas desde la anterior"] = semanas
+    agenda["Frecuencia (sem.)"] = pd.to_numeric(agenda["Frecuencia (sem.)"], errors="coerce")
+    return agenda.reset_index(drop=True)
+
+
+def agenda_sin_internas(agenda):
+    """Copia visible: sin `_id_interno` ni `_fecha`."""
+    if not isinstance(agenda, pd.DataFrame):
+        return _agenda_vacia().drop(columns=list(COLUMNAS_AGENDA_INTERNAS), errors="ignore")
+    return agenda.drop(columns=list(COLUMNAS_AGENDA_INTERNAS), errors="ignore")
+
+
+def fechas_agenda(agenda):
+    """Fechas reales de la agenda, únicas y ordenadas."""
+    if not isinstance(agenda, pd.DataFrame) or agenda.empty:
+        return []
+    if "_fecha" in agenda.columns:
+        valores = [como_fecha(valor) for valor in agenda["_fecha"]]
+    elif "Fecha" in agenda.columns:
+        valores = [como_fecha(valor) for valor in agenda["Fecha"]]
+    else:
+        return []
+    unicas = sorted({fecha for fecha in valores if fecha is not None})
+    return unicas
+
+
+def filtrar_agenda_dia(agenda, fecha):
+    """Filas de un día, comparando la fecha real y no el texto visible."""
+    if not isinstance(agenda, pd.DataFrame) or agenda.empty:
+        return agenda.iloc[0:0] if isinstance(agenda, pd.DataFrame) else _agenda_vacia()
+    objetivo = como_fecha(fecha)
+    if objetivo is None:
+        return agenda.iloc[0:0]
+    if "_fecha" in agenda.columns:
+        mascara = agenda["_fecha"].map(como_fecha).eq(objetivo)
+    elif "Fecha" in agenda.columns:
+        mascara = agenda["Fecha"].map(como_fecha).eq(objetivo)
+    else:
+        return agenda.iloc[0:0]
+    return agenda.loc[mascara].copy()
 
 
 def _vacio_freq(freq):
@@ -907,6 +1177,84 @@ def _vacio_freq(freq):
         return float(freq) <= 0
     except (TypeError, ValueError):
         return True
+
+
+def generar_plan_detallado(
+    df,
+    freq_map=None,
+    horizon_weeks=12,
+    max_visits_day=8,
+    prefer_routes=True,
+    start_date=None,
+    working_days=None,
+    *,
+    matriz_frecuencias=None,
+    estrategia="crecer",
+    prioridades=None,
+    modelo=None,
+    cupo_viernes=None,
+    redondeo="arriba",
+    periodos_viernes=None,
+):
+    """Agenda y visitas no programadas.
+
+    Devuelve `(None, tabla vacía)` si no hay clientes visitables con segmento
+    válido. Si hay clientes pero ninguna visita cabe, la agenda queda vacía
+    y `no_programadas` explica el motivo.
+    """
+    if working_days is None:
+        working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
+
+    preparados = asignar_id_interno(
+        preparar_clientes(
+            df,
+            horizon_weeks,
+            freq_map,
+            matriz_frecuencias=matriz_frecuencias,
+            estrategia=estrategia,
+            prioridades=prioridades,
+            modelo=modelo,
+            start_date=start_date,
+            redondeo=redondeo,
+        )
+    )
+    if "visitable" in preparados.columns:
+        elegibles = preparados["visitable"] == True  # noqa: E712 - mismo criterio que el plan original
+    else:
+        elegibles = pd.Series(True, index=preparados.index)
+    # Frecuencia ausente: no es un segmento planificable. Un 0 manual sigue siendo válido.
+    con_frecuencia = ~preparados["freq_semanas"].map(_vacio_freq)
+    reconocidos = preparados[elegibles & con_frecuencia]
+    if reconocidos.empty:
+        return None, _no_programadas_vacio()
+
+    visitables = reconocidos[reconocidos["visitas_a_realizar"] > 0].copy()
+    if visitables.empty:
+        return _agenda_vacia(), _no_programadas_vacio()
+
+    if "ruta" not in visitables.columns:
+        visitables["ruta"] = ""
+    if "nombre_comercial" not in visitables.columns:
+        visitables["nombre_comercial"] = ""
+    visitables = visitables.sort_values(
+        ["prioridad", "ruta", "nombre_comercial"],
+        kind="mergesort",
+    )
+    dias = dias_del_horizonte(horizon_weeks, start_date, working_days)
+    carga, incidencias = _repartir(
+        visitables,
+        dias,
+        max_visits_day,
+        prefer_routes,
+        cupo_viernes,
+        periodos_viernes,
+    )
+    agenda = _filas_agenda(carga)
+    if incidencias:
+        no_programadas = pd.DataFrame(incidencias, columns=COLUMNAS_NO_PROGRAMADAS)
+    else:
+        no_programadas = _no_programadas_vacio()
+    return agenda, no_programadas
 
 
 def generar_plan(
@@ -935,56 +1283,27 @@ def generar_plan(
     códigos con prima usan la segmentación en dos ejes. `redondeo="arriba"`
     es el cálculo de siempre; `"cercano"` redondea al entero más próximo, con
     al menos 1 visita si el cliente entra en el plan.
+
+    Entre dos visitas del mismo cliente hay al menos frecuencia × 7 días
+    naturales. Si una visita no cabe, no se programa.
     """
-    if working_days is None:
-        working_days = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
-
-    preparados = asignar_id_interno(
-        preparar_clientes(
-            df,
-            horizon_weeks,
-            freq_map,
-            matriz_frecuencias=matriz_frecuencias,
-            estrategia=estrategia,
-            prioridades=prioridades,
-            modelo=modelo,
-            start_date=start_date,
-            redondeo=redondeo,
-        )
+    agenda, _no_programadas = generar_plan_detallado(
+        df,
+        freq_map,
+        horizon_weeks,
+        max_visits_day,
+        prefer_routes,
+        start_date,
+        working_days,
+        matriz_frecuencias=matriz_frecuencias,
+        estrategia=estrategia,
+        prioridades=prioridades,
+        modelo=modelo,
+        cupo_viernes=cupo_viernes,
+        redondeo=redondeo,
+        periodos_viernes=periodos_viernes,
     )
-    if "visitable" in preparados.columns:
-        elegibles = preparados["visitable"] == True  # noqa: E712 - mismo criterio que el plan original
-    else:
-        elegibles = pd.Series(True, index=preparados.index)
-    # Frecuencia ausente: no es un segmento planificable. Un 0 manual sigue siendo válido.
-    con_frecuencia = ~preparados["freq_semanas"].map(_vacio_freq)
-    reconocidos = preparados[elegibles & con_frecuencia]
-    if reconocidos.empty:
-        return None
-
-    visitables = reconocidos[reconocidos["visitas_a_realizar"] > 0].copy()
-    if visitables.empty:
-        return _agenda_vacia()
-
-    if "ruta" not in visitables.columns:
-        visitables["ruta"] = ""
-    if "nombre_comercial" not in visitables.columns:
-        visitables["nombre_comercial"] = ""
-    visitables = visitables.sort_values(
-        ["prioridad", "ruta", "nombre_comercial"],
-        kind="mergesort",
-    )
-    dias = dias_del_horizonte(horizon_weeks, start_date, working_days)
-    return _filas_agenda(
-        _repartir(
-            visitables,
-            dias,
-            max_visits_day,
-            prefer_routes,
-            cupo_viernes,
-            periodos_viernes,
-        )
-    )
+    return agenda
 
 
 def _comercial_de(row):

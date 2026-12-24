@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 
 from planificador import cuadrar_cobertura, generar_plan
-from util_ejemplo import DIAS, ejemplo, tabla
+from util_ejemplo import DIAS, ejemplo, fechas_reales, tabla
 
 INICIO = date(2026, 1, 5)
 FREQ = {"A": 4, "B": 6, "C": 8, "P": 10}
@@ -56,7 +56,7 @@ def test_ajustado_cuando_la_demanda_llena_los_huecos():
     df = tabla(_clientes("EJEMPLO Norte", 9))
     agenda = _plan(df)
     assert len(agenda) == 9
-    conteo = agenda.groupby(pd.to_datetime(agenda["Fecha"]).dt.day_of_week).size()
+    conteo = agenda.groupby(fechas_reales(agenda).dt.day_of_week).size()
     assert int(conteo.loc[4]) == 1
     assert int(conteo.drop(4).max()) == 2
 
@@ -124,7 +124,9 @@ def test_sobreesfuerzo_detalla_quien_y_cuantas_visitas_faltan():
 
 
 def test_faltan_visitas_aunque_sobre_tiempo():
-    # Un cliente no repite día. Con solo lunes y martes, de 5 visitas pedidas caben 2.
+    # Un cliente no repite día. Frecuencia 1 semana = 7 días naturales:
+    # lunes y martes de la misma semana no pueden llevar las dos visitas.
+    # De 5 visitas pedidas cabe 1.
     df = tabla(
         [
             ejemplo(
@@ -141,21 +143,21 @@ def test_faltan_visitas_aunque_sobre_tiempo():
         working_days=["Lunes", "Martes"],
     )
     agenda = _plan(df, **ajustes)
-    assert len(agenda) == 2
-    assert agenda["Fecha"].nunique() == 2
+    assert len(agenda) == 1
+    assert agenda["Fecha"].nunique() == 1
     assert not agenda.duplicated(["Fecha", "Cliente"]).any()
     cuadre = cuadrar_cobertura(df, agenda, **_cuadre_params(**ajustes))
     cobertura = cuadre["resumen"]["cobertura"]
     assert cobertura["cuadra"] is False
     assert cobertura["visitas_objetivo"] == 5
-    assert cobertura["visitas_planificadas"] == 2
+    assert cobertura["visitas_planificadas"] == 1
     assert len(cobertura["faltantes"]) == 1
     falta = cobertura["faltantes"][0]
     assert falta["nombre"] == "EJEMPLO Parcial"
     assert falta["codigo"] == "COD-EJEMPLO-PARCIAL"
     assert falta["visitas_objetivo"] == 5
-    assert falta["visitas_planificadas"] == 2
-    assert falta["visitas_faltantes"] == 3
+    assert falta["visitas_planificadas"] == 1
+    assert falta["visitas_faltantes"] == 4
     capacidad = cuadre["resumen"]["capacidad"]
     assert capacidad["huecos_disponibles"] == 16
     assert capacidad["estado"] == "Tiempo ocioso"
