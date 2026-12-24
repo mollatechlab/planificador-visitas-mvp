@@ -1490,25 +1490,26 @@ def tabla_preview(propuesta):
 def aplicar_propuesta(maestro, propuesta):
     """Copia del maestro con la propuesta escrita en visitas manual o en el comercial.
 
-    Reducir fija `visitas_manual`. Mover cambia `comercial`. El resto de filas
-    no se toca. La copia entra en la descarga porque es el maestro de la sesión.
+    Reducir y añadir fijan `visitas_manual`. Mover cambia `comercial`. El resto
+    de filas no se toca. La copia entra en la descarga porque es el maestro de
+    la sesión.
     """
     df = asegurar_refs(maestro)
     if not propuesta or not propuesta.get("cambios"):
         return df
     tipo = propuesta.get("tipo")
-    if tipo not in {"reducir", "mover"}:
-        raise ValueError(f"Propuesta desconocida: {tipo!r}. Usa 'reducir' o 'mover'.")
+    if tipo not in {"reducir", "mover", "anadir"}:
+        raise ValueError(f"Propuesta desconocida: {tipo!r}. Usa 'reducir', 'mover' o 'anadir'.")
     salida = df.copy()
     indice = {ref: i for i, ref in enumerate(salida["_ref"])}
     for cambio in propuesta["cambios"]:
         i = indice.get(cambio.get("_ref"))
         if i is None:
             continue
-        if tipo == "reducir":
-            salida.at[i, "visitas_manual"] = int(cambio["visitas_propuestas"])
-        else:
+        if tipo == "mover":
             salida.at[i, "comercial"] = str(cambio["comercial_propuesto"])
+        else:
+            salida.at[i, "visitas_manual"] = int(cambio["visitas_propuestas"])
     return asegurar_refs(salida)
 
 

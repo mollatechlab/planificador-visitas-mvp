@@ -618,3 +618,172 @@ def test_aceptar_escribe_el_maestro_y_el_saldo_resultante_sin_tocar_el_original(
     # CA se queda en 2 (manual) y AA pasa a 1. La cifra manual manda sobre la frecuencia.
     assert int((plan["agenda"]["Cliente"] == "EJEMPLO AA").sum()) == 1
     assert int((plan["agenda"]["Cliente"] == "EJEMPLO CA").sum()) == 2
+
+
+def _ociosos():
+    return _filas(
+        ejemplo(
+            nombre_comercial="EJEMPLO CA",
+            codigo="COD-EJEMPLO-CA",
+            tipo="CA'",
+            visitas_manual=1,
+        ),
+        ejemplo(
+            nombre_comercial="EJEMPLO AA",
+            codigo="COD-EJEMPLO-AA",
+            tipo="AA'",
+            visitas_manual=1,
+        ),
+    )
+
+
+def test_anadir_propone_visitas_extra_cuando_hay_huecos_libres():
+    df = _ociosos()
+    panel = panel_de_cuadre(df, **_params(horizon_weeks=3, max_visits_day=1, working_days=["Lunes"], matriz_frecuencias={("C", "A"): 1, ("A", "A"): 1}))
+    assert panel["por_comercial"]["EJEMPLO Norte"]["saldo"] == 1
+    assert panel["por_comercial"]["EJEMPLO Norte"]["estado"] == "Tiempo ocioso"
+    anadir = next(p for p in panel["propuestas"] if p["tipo"] == "anadir")
+    assert anadir["exceso"] == 1
+    assert anadir["visitas_afectadas"] == 1
+    assert anadir["cubre_exceso"] is True
+    assert anadir["saldo_antes"] == 1
+    assert anadir["saldo_despues"] == 0
+    assert [p["tipo"] for p in panel["propuestas"] if p["tipo"] == "reducir"] == []
+
+
+def test_anadir_llena_los_huecos_en_turnos_y_respeta_la_prioridad():
+    df = _ociosos()
+    base = _params(
+        horizon_weeks=4,
+        max_visits_day=1,
+        working_days=["Lunes"],
+        matriz_frecuencias={("C", "A"): 1, ("A", "A"): 1},
+    )
+    crecer = panel_de_cuadre(df, **base)
+    assert crecer["por_comercial"]["EJEMPLO Norte"]["saldo"] == 2
+    anadir = next(p for p in crecer["propuestas"] if p["tipo"] == "anadir")
+    por_nombre = {c["nombre"]: c for c in anadir["cambios"]}
+    assert por_nombre["EJEMPLO CA"]["visitas_propuestas"] == 2
+    assert por_nombre["EJEMPLO AA"]["visitas_propuestas"] == 2
+    assert anadir["saldo_despues"] == 0
+    assert anadir["cubre_exceso"] is True
+
+    un_hueco = panel_de_cuadre(
+        df,
+        **{**base, "horizon_weeks": 3},
+    )
+    elegido = next(p for p in un_hueco["propuestas"] if p["tipo"] == "anadir")
+    assert [c["nombre"] for c in elegido["cambios"]] == ["EJEMPLO CA"]
+
+    defender = panel_de_cuadre(df, **{**base, "horizon_weeks": 3, "estrategia": "defender_a"})
+    elegido_def = next(p for p in defender["propuestas"] if p["tipo"] == "anadir")
+    assert [c["nombre"] for c in elegido_def["cambios"]] == ["EJEMPLO AA"]
+
+
+def test_anadir_se_detiene_si_ningun_cliente_cabe_mas_por_separacion():
+    df = _filas(
+        ejemplo(
+            nombre_comercial="EJEMPLO Tope",
+            codigo="COD-EJEMPLO-TOPE",
+            tipo="AA'",
+            visitas_manual=2,
+        )
+    )
+    panel = panel_de_cuadre(
+        df,
+        **_params(
+            horizon_weeks=4,
+            max_visits_day=2,
+            working_days=["Lunes"],
+            matriz_frecuencias={("A", "A"): 2},
+        ),
+    )
+    assert panel["por_comercial"]["EJEMPLO Norte"]["huecos"] == 8
+    assert panel["por_comercial"]["EJEMPLO Norte"]["saldo"] == 6
+    assert [p for p in panel["propuestas"] if p["tipo"] == "anadir"] == []
+
+
+def test_anadir_incluye_turno_siguiente_y_no_toca_no_visitables_incompletos_ni_cero_manual():
+    df = _filas(
+        ejemplo(
+            nombre_comercial="EJEMPLO Cabe",
+            codigo="COD-EJEMPLO-CABE",
+            tipo="CA'",
+            visitas_manual=3,
+        ),
+        ejemplo(
+            nombre_comercial="EJEMPLO Cero",
+            codigo="COD-EJEMPLO-CERO",
+            tipo="CA'",
+            visitas_manual=0,
+        ),
+        ejemplo(
+            nombre_comercial="EJEMPLO Siguiente",
+            codigo="COD-EJEMPLO-SIG",
+            tipo="AC'",
+        ),
+        ejemplo(
+            nombre_comercial="EJEMPLO Fuera",
+            codigo="COD-EJEMPLO-FUERA",
+            tipo="CA'",
+            visitas_manual=1,
+            visitable=False,
+        ),
+        ejemplo(
+            nombre_comercial="EJEMPLO Incompleto",
+            codigo="COD-EJEMPLO-INC",
+            tipo="P",
+        ),
+    )
+    panel = panel_de_cuadre(
+        df,
+        **_params(
+            horizon_weeks=6,
+            max_visits_day=1,
+            working_days=["Lunes"],
+            matriz_frecuencias={("C", "A"): 2, ("A", "C"): 16},
+        ),
+    )
+    anadir = next(p for p in panel["propuestas"] if p["tipo"] == "anadir")
+    nombres = [c["nombre"] for c in anadir["cambios"]]
+    assert "EJEMPLO Cero" not in nombres
+    assert "EJEMPLO Fuera" not in nombres
+    assert "EJEMPLO Incompleto" not in nombres
+    assert "EJEMPLO Cabe" not in nombres
+    siguiente = next(c for c in anadir["cambios"] if c["nombre"] == "EJEMPLO Siguiente")
+    assert siguiente["visitas"] in {0, 1}
+    assert siguiente["visitas_propuestas"] == siguiente["visitas"] + 1
+
+
+def test_aceptar_anadir_escribe_manual_y_actualiza_el_saldo():
+    df = _ociosos()
+    original = df.copy()
+    panel = calcular_panel(
+        df,
+        horizonte=3,
+        max_visitas=1,
+        fecha_inicio=INICIO,
+        dias=["Lunes"],
+        matriz={("C", "A"): 1, ("A", "A"): 1},
+        estrategia="crecer",
+    )
+    anadir = next(p for p in panel["propuestas"] if p["tipo"] == "anadir")
+    aplicado = aplicar_propuesta(df, anadir)
+    pd.testing.assert_frame_equal(df, original)
+    ca = aplicado.loc[aplicado["nombre_comercial"] == "EJEMPLO CA"].iloc[0]
+    aa = aplicado.loc[aplicado["nombre_comercial"] == "EJEMPLO AA"].iloc[0]
+    assert int(ca["visitas_manual"]) == 2
+    assert int(aa["visitas_manual"]) == 1
+    despues = calcular_panel(
+        aplicado,
+        horizonte=3,
+        max_visitas=1,
+        fecha_inicio=INICIO,
+        dias=["Lunes"],
+        matriz={("C", "A"): 1, ("A", "A"): 1},
+        estrategia="crecer",
+    )
+    assert despues["por_comercial"]["EJEMPLO Norte"]["saldo"] == anadir["saldo_despues"]
+    csv_bytes = exportar_maestro_csv(aplicado)
+    recuperado = leer_tabla(BytesIO(csv_bytes), "maestro_ejemplo.csv")
+    assert int(recuperado.loc[recuperado["nombre_comercial"] == "EJEMPLO CA", "visitas_manual"].iloc[0]) == 2
