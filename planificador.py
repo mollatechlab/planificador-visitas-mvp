@@ -1098,27 +1098,24 @@ def _repartir(visitables, dias, max_visits_day, prefer_routes, cupo_viernes=None
                 motivos.append(MOTIVO_HUECOS)
                 break
             candidatos = [
-                dia for dia in con_hueco if _respeta_separacion(dia, asignados, minimo)
+                dia
+                for dia in con_hueco
+                if _respeta_separacion(dia, asignados, minimo)
+                and (not asignados or (dia - max(asignados)).days + 1e-9 >= minimo)
             ]
             if not candidatos:
                 motivos.append(MOTIVO_SEPARACION)
-                break
+                continue
             objetivo = _fecha_objetivo(dias, indice, objetivo_visitas)
             radio = _radio_ventana(freq)
-            en_ventana = [
+            compatibles = [
                 dia
                 for dia in candidatos
-                if _en_ventana(dia, objetivo, radio)
-                and (not asignados or (dia - max(asignados)).days + 1e-9 >= minimo)
+                if _en_ventana(dia, objetivo, radio) and _ruta_compatible(carga, dia, ruta)
             ]
-            compatibles = [
-                dia for dia in en_ventana if _ruta_compatible(carga, dia, ruta)
-            ]
-            if not compatibles and _numero_ruta(ruta) is None:
+            if not compatibles:
                 compatibles = [
-                    dia
-                    for dia in candidatos
-                    if (not asignados or (dia - max(asignados)).days + 1e-9 >= minimo)
+                    dia for dia in candidatos if _ruta_compatible(carga, dia, ruta)
                 ]
             if not compatibles:
                 motivos.append(MOTIVO_RUTA)

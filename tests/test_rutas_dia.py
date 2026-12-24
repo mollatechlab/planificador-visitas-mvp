@@ -224,6 +224,56 @@ def test_la_regla_vale_aunque_no_se_agrupe_por_ruta():
     _assert_regla_rutas(agenda)
 
 
+def test_si_la_ventana_no_cabe_se_usa_otro_dia_del_horizonte():
+    df = tabla(
+        [
+            _cliente(1, "2", tipo="AA'", visitas_manual=1),
+            _cliente(2, "3", tipo="AA'", visitas_manual=1),
+            _cliente(3, "4", tipo="AA'", visitas_manual=1),
+        ]
+    )
+    agenda, faltan = _detalle(
+        df,
+        horizon_weeks=2,
+        max_visits_day=8,
+        working_days=["Lunes"],
+        matriz_frecuencias={("A", "A"): 1},
+        periodos_viernes=None,
+    )
+    assert faltan.empty
+    assert len(agenda) == 3
+    _assert_regla_rutas(agenda)
+    por_fecha = {
+        fecha: _numeros_del_dia(grupo) for fecha, grupo in agenda.groupby("Fecha")
+    }
+    assert len(por_fecha) == 2
+    assert [2, 3] in por_fecha.values()
+    assert [4] in por_fecha.values()
+
+
+def test_motivo_separacion_si_el_hueco_no_respeta_la_frecuencia():
+    df = tabla(
+        [
+            _cliente(1, "3", tipo="AA'", visitas_manual=3),
+        ]
+    )
+    agenda, faltan = _detalle(
+        df,
+        horizon_weeks=8,
+        matriz_frecuencias={("A", "A"): 4},
+    )
+    assert not faltan.empty
+    assert MOTIVO_SEPARACION in str(faltan.iloc[0]["Motivo"])
+    assert MOTIVO_RUTA not in str(faltan.iloc[0]["Motivo"])
+    pares = 0
+    grupo = agenda[agenda["Cliente"] == "EJEMPLO Ruta 01"].sort_values("_fecha")
+    fechas = list(pd.to_datetime(grupo["_fecha"]))
+    for previa, siguiente in zip(fechas, fechas[1:]):
+        pares += 1
+        assert (siguiente - previa).days + 1e-9 >= 28
+    assert pares >= 1
+
+
 def test_invariantes_con_cupo_viernes_y_prioridad():
     df = tabla(
         [_cliente(i, str((i % 5) + 2), tipo="CA'") for i in range(10)]
