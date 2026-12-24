@@ -387,6 +387,14 @@ def test_plan_sin_columna_ruta_y_mapa_con_tildes():
     assert coordenadas_localidad("EJEMPLOVILLE") is None
     assert coordenadas_localidad(None) is None
     assert columnas_orden_dia(agenda) == ["Cliente", "Localidad", "Tipo"]
+    agenda_con_comercial = agenda.copy()
+    agenda_con_comercial["Comercial"] = "EJEMPLO Norte"
+    assert columnas_orden_dia(agenda_con_comercial) == [
+        "Comercial",
+        "Cliente",
+        "Localidad",
+        "Tipo",
+    ]
     assert filas_mapa(pd.DataFrame(), "2026-01-05") == []
 
 
@@ -403,6 +411,7 @@ def test_excel_del_plan_trae_agenda_cuadre_y_faltantes():
     agenda_xlsx = pd.read_excel(libro, sheet_name="Agenda")
     assert "_id_interno" not in agenda_xlsx.columns
     assert "_fecha" not in agenda_xlsx.columns
+    assert "Comercial" in agenda_xlsx.columns
     assert "Frecuencia (sem.)" in agenda_xlsx.columns
     assert "Semanas desde la anterior" in agenda_xlsx.columns
     cuadre = pd.read_excel(libro, sheet_name="Cuadre")

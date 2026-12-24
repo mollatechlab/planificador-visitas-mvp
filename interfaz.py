@@ -1030,7 +1030,9 @@ def generar_agendas(
             continue
         alguno = True
         if not agenda.empty:
-            partes.append(agenda)
+            bloque = agenda.copy()
+            bloque["Comercial"] = nombre
+            partes.append(bloque)
         if isinstance(no_programadas, pd.DataFrame) and not no_programadas.empty:
             bloque = no_programadas.copy()
             bloque["Comercial"] = nombre
@@ -1346,7 +1348,50 @@ def filas_mapa(agenda, fecha):
 
 
 def columnas_orden_dia(agenda):
-    return [columna for columna in ("Cliente", "Localidad", "Ruta", "Tipo") if columna in agenda.columns]
+    return [
+        columna
+        for columna in ("Comercial", "Cliente", "Localidad", "Ruta", "Tipo")
+        if columna in agenda.columns
+    ]
+
+
+def promedio_visitas_por_comercial(agenda):
+    vacio = {"por_comercial": {}, "valor": 0.0, "varios": False}
+    if not isinstance(agenda, pd.DataFrame) or agenda.empty:
+        return vacio
+    if "Comercial" not in agenda.columns:
+        dias = max(len(fechas_agenda(agenda)), 1)
+        return {"por_comercial": {}, "valor": len(agenda) / dias, "varios": False}
+    por_comercial = {}
+    for nombre, grupo in agenda.groupby(agenda["Comercial"].map(etiqueta_comercial), sort=True):
+        dias = max(len(fechas_agenda(grupo)), 1)
+        por_comercial[str(nombre)] = len(grupo) / dias
+    if not por_comercial:
+        dias = max(len(fechas_agenda(agenda)), 1)
+        return {"por_comercial": {}, "valor": len(agenda) / dias, "varios": False}
+    valor = sum(por_comercial.values()) / len(por_comercial)
+    return {
+        "por_comercial": por_comercial,
+        "valor": valor,
+        "varios": len(por_comercial) > 1,
+    }
+
+
+def texto_caption_mapa(agenda, fecha, n_mapa):
+    dia_df = filtrar_agenda_dia(agenda, fecha)
+    n_visitas = 0 if not isinstance(dia_df, pd.DataFrame) else len(dia_df)
+    desglose = ""
+    if isinstance(dia_df, pd.DataFrame) and "Comercial" in dia_df.columns and not dia_df.empty:
+        conteos = dia_df["Comercial"].map(etiqueta_comercial).value_counts()
+        if len(conteos) > 1:
+            partes = ", ".join(
+                f"{nombre} {int(conteos[nombre])}" for nombre in sorted(conteos.index.astype(str))
+            )
+            desglose = f" ({partes})"
+    return (
+        f"Día {etiqueta_dia_mapa(fecha)}: {n_visitas} visitas{desglose} · "
+        f"{int(n_mapa)} con ubicación en el mapa"
+    )
 
 
 def calcular_panel(

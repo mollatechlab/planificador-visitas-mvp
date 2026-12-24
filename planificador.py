@@ -140,6 +140,7 @@ DIAS_SEMANA_VISIBLE = [
 COLUMNAS_AGENDA = [
     "Fecha",
     "Día",
+    "Comercial",
     "Código",
     "Cliente",
     "Localidad",
@@ -1097,6 +1098,7 @@ def _filas_agenda(carga):
                 {
                     "Fecha": formatear_fecha(fecha),
                     "Día": nombre_dia(fecha),
+                    "Comercial": "",
                     "Código": visita["codigo"],
                     "Cliente": visita["nombre"],
                     "Localidad": visita["localidad"],

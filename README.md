@@ -43,7 +43,7 @@ streamlit run app.py
 
 En la barra lateral:
 
-- Comercial: `Todos` o uno concreto. El plan y la tabla visible se limitan a esa selección; el resto del maestro se conserva.
+- Comercial: `Todos` o uno concreto. El plan y la tabla visible se limitan a esa selección; el resto del maestro se conserva. Si cambias el comercial después de generar, el plan anterior se oculta y hay que pulsar de nuevo **Generar Plan de Visitas**.
 - Estrategia: `Crecer (por defecto)` o `Defender clientes A`.
 - Matriz orientativa editable (`actual × potencial`, en semanas).
 - Horizonte, máximo de visitas por día, agrupar por ruta, fecha de inicio (dd/mm/aaaa) y días laborables.
@@ -52,13 +52,19 @@ En la barra lateral:
 
 Al generar el plan se llama al motor en modo matriz, con la matriz editada, la estrategia, el redondeo elegido, el viernes de cada fecha según la temporada y las visitas manuales. Cada comercial tiene su propia agenda.
 
+## Agenda combinada y selector de comercial
+
+Con `Todos`, la agenda junta las visitas de cada comercial y lleva la columna `Comercial` (también en el listado del día y en la hoja Agenda del Excel). El cupo sigue siendo por comercial: un mismo día puede sumar más visitas en la tabla combinada, pero cada comercial no pasa de su máximo. El texto bajo el mapa, si hay más de un comercial, desglosa el día, por ejemplo `16 visitas (EJEMPLO Norte 8, EJEMPLO Sur 8)`. **Promedio visitas/día** se calcula por comercial; con varios, la métrica se etiqueta **Promedio visitas/día por comercial** y no divide el total combinado entre los días.
+
+Si, después de generar, cambias el desplegable de comercial, el plan generado se oculta y aparece: «Has cambiado de comercial. Pulsa «🚀 Generar Plan de Visitas» para generar el plan de nuevo.» El comercial con el que se generó queda guardado en la sesión y se compara con el selector.
+
 Entre dos visitas consecutivas del mismo cliente hay al menos su frecuencia en semanas, contada en días naturales (frecuencia × 7). Es una regla dura: si una visita no cabe con esa separación, no se programa. Se prefieren menos visitas a menos separación. Las visitas de cada cliente se reparten por el horizonte: la visita `i` de `n` apunta a una fecha objetivo separada horizonte/visitas, sin bajar nunca de la frecuencia. Siguen valiendo un cliente como máximo una vez al día, la prioridad, el cupo diario, el viernes por temporada, el turno cuando la frecuencia supera el horizonte y las visitas editadas a mano. Agrupar por ruta solo desempata entre días ya válidos: no rompe la separación.
 
 Si quedan visitas sin programar, un aviso indica el total y una tabla por cliente muestra visitas objetivo, programadas, no programadas y el motivo: `separación mínima` o `sin huecos`. Esas visitas también salen en «Qué falta» del cuadre, porque el objetivo no se ha cubierto. El panel de cuadre en vivo no cambia: sigue midiendo huecos frente a visitas a realizar, antes de generar la agenda.
 
 El bloque **Cuadre por comercial** resume, por comercial y en total, clientes y visitas objetivo frente a lo planificado, si cuadra (`Sí` / `No`), los huecos, el saldo, el porcentaje de carga y el estado (`Tiempo ocioso`, `Ajustado` o `Sobreesfuerzo`). Si alguien no cuadra, una tabla indica qué falta: comercial, cliente, actual, potencial y las visitas objetivo, planificadas y faltantes. Un cliente con turno `Siguiente` no es objetivo: no cuenta en la demanda ni sale en qué falta.
 
-La agenda, en pantalla y en Excel, muestra `Fecha` como dd/mm/aaaa, `Día` en español (lunes…domingo), `Frecuencia (sem.)` y `Semanas desde la anterior` (vacía en la primera visita del cliente en el plan). El orden y el filtro del mapa usan la fecha real, no el texto. El selector del mapa enseña, por ejemplo, `28/12/2026 (lunes)`, y el texto bajo el mapa usa el mismo formato. Los nombres de día no dependen del locale del servidor.
+La agenda, en pantalla y en Excel, muestra `Fecha` como dd/mm/aaaa, `Día` en español (lunes…domingo), `Comercial`, `Frecuencia (sem.)` y `Semanas desde la anterior` (vacía en la primera visita del cliente en el plan). El orden y el filtro del mapa usan la fecha real, no el texto. El selector del mapa enseña, por ejemplo, `28/12/2026 (lunes)`, y el texto bajo el mapa usa el mismo formato. Los nombres de día no dependen del locale del servidor.
 
 Se mantienen la agenda, el mapa del día (no falla si falta la ruta, y localiza la localidad aunque lleve tildes) y la descarga del plan en Excel, con las hojas `Agenda`, `Cuadre`, `Faltantes` y `No programadas`. La hoja Agenda no incluye `_id_interno`.
 
@@ -122,5 +128,7 @@ pytest
 ```
 
 `tests/ejemplos/clientes_ejemplo.csv` son datos ficticios (clientes marcados `EJEMPLO`). No son clientes reales. Las pruebas de la interfaz usan solo ese tipo de datos.
+
+`tests/test_comercial_agenda.py` arma dos comerciales ficticios (`EJEMPLO Norte` y `EJEMPLO Sur`) y comprueba la columna `Comercial`, el cupo por comercial y día, los viernes de temporada y que al cambiar el selector el plan se oculta.
 
 `tests/test_recarga_modulos.py` simula un despliegue con el proceso todavía en marcha: mete en `sys.modules` una versión vieja de un módulo local, sin los nombres que importa `app.py`, ejecuta el control y comprueba que esos nombres ya se pueden importar. Si lee un maestro, es el de `EJEMPLO`.
