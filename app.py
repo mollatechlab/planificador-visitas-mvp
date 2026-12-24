@@ -252,12 +252,14 @@ from interfaz import (
     periodos_iguales,
     periodos_viernes_defecto,
     planificar,
+    promedio_visitas_por_comercial,
     ruta_csv_defecto,
     sincronizar_periodos_viernes,
     tabla_a_matriz,
     tabla_a_periodos,
     tabla_balance,
     tabla_preview,
+    texto_caption_mapa,
     vista_editor,
 )
 from planificador import TURNO_SIGUIENTE, agenda_sin_internas
@@ -413,6 +415,7 @@ def _mostrar_plan(resultado, comercial, fecha):
         total_visits = len(agenda)
         clients_covered = agenda["Cliente"].nunique() if "Cliente" in agenda.columns else 0
         plan_days_count = len(fechas_agenda(agenda))
+        promedios = promedio_visitas_por_comercial(agenda)
         st.success(
             f"✅ Plan generado: **{total_visits}** visitas a **{clients_covered}** clientes "
             f"en {plan_days_count} días laborables"
@@ -420,7 +423,19 @@ def _mostrar_plan(resultado, comercial, fecha):
         col1, col2, col3 = st.columns(3)
         col1.metric("Visitas totales", total_visits)
         col2.metric("Clientes cubiertos", clients_covered)
-        col3.metric("Promedio visitas/día", f"{total_visits / max(plan_days_count, 1):.1f}")
+        if promedios["varios"]:
+            col3.metric(
+                "Promedio visitas/día por comercial",
+                f"{promedios['valor']:.1f}",
+            )
+        else:
+            col3.metric("Promedio visitas/día", f"{promedios['valor']:.1f}")
+        if promedios["varios"]:
+            detalle = ", ".join(
+                f"{nombre} {valor:.1f}"
+                for nombre, valor in promedios["por_comercial"].items()
+            )
+            st.caption(f"Promedio de visitas por día de cada comercial: {detalle}.")
 
         st.subheader("📋 Agenda de Visitas")
         visible = agenda_sin_internas(agenda)
@@ -439,13 +454,10 @@ def _mostrar_plan(resultado, comercial, fecha):
             )
             dia_df = filtrar_agenda_dia(agenda, dia_sel)
             map_data = filas_mapa(agenda, dia_sel)
-            etiqueta = etiqueta_dia_mapa(dia_sel)
             if map_data:
                 map_df = pd.DataFrame(map_data)
                 st.map(map_df[["lat", "lon"]], zoom=10, width="stretch")
-                st.caption(
-                    f"Día {etiqueta}: {len(dia_df)} visitas · {len(map_data)} con ubicación en el mapa"
-                )
+                st.caption(texto_caption_mapa(agenda, dia_sel, len(map_data)))
                 st.write("**Orden sugerido de visitas (por aparición):**")
                 columnas = columnas_orden_dia(dia_df)
                 if columnas:
@@ -908,11 +920,17 @@ if st.button("🚀 Generar Plan de Visitas", type="primary", key="generar"):
         st.session_state.plan_fecha = fecha_inicio
 
 if st.session_state.get("plan_generated") and st.session_state.get("resultado"):
-    _mostrar_plan(
-        st.session_state.resultado,
-        st.session_state.get("plan_comercial", comercial_sel),
-        st.session_state.get("plan_fecha", fecha_inicio),
-    )
+    if st.session_state.get("plan_comercial") != comercial_sel:
+        st.info(
+            "Has cambiado de comercial. Pulsa «🚀 Generar Plan de Visitas» "
+            "para generar el plan de nuevo."
+        )
+    else:
+        _mostrar_plan(
+            st.session_state.resultado,
+            st.session_state.get("plan_comercial", comercial_sel),
+            st.session_state.get("plan_fecha", fecha_inicio),
+        )
 
 st.divider()
 st.caption(
