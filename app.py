@@ -392,7 +392,7 @@ def _mostrar_plan(resultado, comercial, fecha):
         st.subheader("Visitas no programadas")
         st.caption(
             "Por cliente: visitas objetivo, programadas y no programadas. "
-            "El motivo es «separación mínima» o «sin huecos»."
+            "El motivo es «separación mínima», «sin huecos» o «ruta»."
         )
         st.dataframe(no_programadas, hide_index=True, width="stretch")
 
